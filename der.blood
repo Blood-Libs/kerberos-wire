@@ -1,0 +1,1146 @@
+/// Strict ASN.1 DER (ITU-T X.690) zero-allocation primitive cursor (`DerCursor`),
+/// ergonomic slice reader (`DerReader`), and canonical DER writer (`DerWriter`)
+/// tailored for RFC 4120 Kerberos v5.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// ASN.1 DER Universal Tag Bytes & Tag Class
+// ---------------------------------------------------------------------------
+
+pub const DER_TAG_BOOLEAN: u8 = 0x01u8
+pub const DER_TAG_INTEGER: u8 = 0x02u8
+pub const DER_TAG_BIT_STRING: u8 = 0x03u8
+pub const DER_TAG_OCTET_STRING: u8 = 0x04u8
+pub const DER_TAG_NULL: u8 = 0x05u8
+pub const DER_TAG_OID: u8 = 0x06u8
+pub const DER_TAG_UTF8_STRING: u8 = 0x0Cu8
+pub const DER_TAG_GENERALIZED_TIME: u8 = 0x18u8
+pub const DER_TAG_GENERAL_STRING: u8 = 0x1Bu8
+pub const DER_TAG_SEQUENCE: u8 = 0x30u8
+pub const DER_TAG_SET: u8 = 0x31u8
+
+/// ASN.1 identifier tag class (top 2 bits of the first tag octet).
+@derive(Copy, Eq, Show)
+pub enum TagClass {
+    Universal
+    Application
+    ContextSpecific
+    Private
+}
+
+/// Convert the 2-bit class prefix (`0..=3`) into `TagClass`.
+@inline(always)
+pub fn TagClass.from_bits(bits: u8) -> TagClass {
+    match bits & 0x03u8 {
+        0u8 => .Universal,
+        1u8 => .Application,
+        2u8 => .ContextSpecific,
+        _ => .Private,
+    }
+}
+
+/// Convert `TagClass` into its 2-bit prefix (`0..=3`).
+@inline(always)
+pub fn TagClass.to_bits(c: TagClass) -> u8 {
+    match c {
+        .Universal => 0u8,
+        .Application => 1u8,
+        .ContextSpecific => 2u8,
+        .Private => 3u8,
+    }
+}
+
+/// Build an explicit constructed `[APPLICATION N]` tag byte (`N in 0..=30`).
+@inline(always)
+pub fn der_app_tag(num: u8) -> u8 {
+    0x60u8 | (num & 0x1Fu8)
+}
+
+/// Build a primitive `[APPLICATION N]` tag byte (`N in 0..=30`).
+@inline(always)
+pub fn der_app_primitive_tag(num: u8) -> u8 {
+    0x40u8 | (num & 0x1Fu8)
+}
+
+/// Build an explicit constructed context-specific `[N]` tag byte (`N in 0..=30`).
+@inline(always)
+pub fn der_ctx_tag(num: u8) -> u8 {
+    0xA0u8 | (num & 0x1Fu8)
+}
+
+/// Build an implicit primitive context-specific `[N]` tag byte (`N in 0..=30`).
+@inline(always)
+pub fn der_ctx_primitive_tag(num: u8) -> u8 {
+    0x80u8 | (num & 0x1Fu8)
+}
+
+/// Decoded short-form ASN.1 DER tag (`number in 0..=30`).
+@derive(Copy, Eq, Show)
+pub struct DerTag {
+    pub class: TagClass
+    pub constructed: bool
+    pub number: u8
+    pub raw: u8
+}
+
+/// Decode a single-byte ASN.1 tag (`0..=30`; Kerberos v5 uses tags `0..=30` exclusively).
+@inline(always)
+pub fn DerTag.from_byte(b: u8) -> DerTag {
+    DerTag {
+        class: TagClass.from_bits(b >> 6u8),
+        constructed: (b & 0x20u8) != 0u8,
+        number: b & 0x1Fu8,
+        raw: b,
+    }
+}
+
+/// Zero-copy ASN.1 DER TLV referencing a slice of the original buffer.
+@derive(Copy)
+pub struct DerTlv {
+    pub tag: DerTag
+    pub value: [u8]
+    pub raw: [u8]
+    pub offset: u64
+}
+
+/// Pure-index span returned by `DerCursor.read_tlv_span`.
+@derive(Copy, Eq, Show)
+pub struct DerSpan {
+    pub tag: DerTag
+    pub tlv_start: u64
+    pub val_start: u64
+    pub val_end: u64
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.8 — KerberosFlags (32-bit MSB-first BIT STRING)
+// ---------------------------------------------------------------------------
+
+/// 32-bit MSB-first Kerberos flag word (`RFC 4120 §5.2.8`).
+///
+/// Per RFC 4120, bit `0` is the most significant bit (`0x8000_0000`) and bit `31`
+/// is the least significant bit (`0x0000_0001`).
+@derive(Copy, Eq, Show)
+pub struct KerberosFlags {
+    pub raw: u32
+}
+
+@inline(always)
+pub fn KerberosFlags.new(raw: u32) -> KerberosFlags {
+    KerberosFlags { raw }
+}
+
+@inline(always)
+pub fn KerberosFlags.empty() -> KerberosFlags {
+    KerberosFlags { raw: 0u32 }
+}
+
+/// True if MSB-first bit `bit_index` (`0..=31`) is set.
+@inline(always)
+pub fn KerberosFlags.bit(f: KerberosFlags, bit_index: u8) -> bool {
+    if bit_index >= 32u8 {
+        return false
+    }
+    let shift: u32 = 31u32 - bit_index.to_u32()
+    ((f.raw >> shift) & 1u32) != 0u32
+}
+
+/// True if all bits in `mask` are set.
+@inline(always)
+pub fn KerberosFlags.has(f: KerberosFlags, mask: u32) -> bool {
+    (f.raw & mask) == mask
+}
+
+/// Return flags with `mask` bits OR'd in.
+@inline(always)
+pub fn KerberosFlags.with_mask(f: KerberosFlags, mask: u32) -> KerberosFlags {
+    KerberosFlags { raw: f.raw | mask }
+}
+
+/// Return flags with MSB-first bit `bit_index` (`0..=31`) set.
+@inline(always)
+pub fn KerberosFlags.with_bit(f: KerberosFlags, bit_index: u8) -> KerberosFlags {
+    if bit_index >= 32u8 {
+        return f
+    }
+    let shift: u32 = 31u32 - bit_index.to_u32()
+    KerberosFlags { raw: f.raw | (1u32 << shift) }
+}
+
+/// Convert flags into their 4 big-endian wire octets.
+@inline(always)
+pub fn KerberosFlags.to_be_bytes(f: KerberosFlags) -> [u8; 4] {
+    [
+        ((f.raw >> 24u32) & 0xFFu32).to_u8(),
+        ((f.raw >> 16u32) & 0xFFu32).to_u8(),
+        ((f.raw >> 8u32) & 0xFFu32).to_u8(),
+        (f.raw & 0xFFu32).to_u8(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.3 — KerberosTime (GeneralizedTime YYYYMMDDHHMMSSZ)
+// ---------------------------------------------------------------------------
+
+/// UTC timestamp encoded as ASN.1 `GeneralizedTime` without fractional seconds (`RFC 4120 §5.2.3`).
+@derive(Copy, Eq, Show)
+pub struct KerberosTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// True iff `year` is a Gregorian leap year.
+@inline(always)
+pub fn is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16)
+}
+
+/// Number of calendar days in `(year, month)` (`month in 1..=12`), or `0` for invalid month.
+@inline(always)
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Construct a calendar-validated `KerberosTime`.
+pub fn KerberosTime.new(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> KerberosTime fails { KrbWireError } {
+    if year > 9999u16 {
+        fail .InvalidKerberosTime { offset: 0u64 }
+    }
+    let dim: u8 = days_in_month(year, month)
+    if dim == 0u8 || day < 1u8 || day > dim || hour > 23u8 || minute > 59u8 || second > 59u8 {
+        fail .InvalidKerberosTime { offset: 0u64 }
+    }
+    KerberosTime { year, month, day, hour, minute, second }
+}
+
+@inline(always)
+priv fn parse_ascii_digit(b: u8, offset: u64) -> u8 fails { KrbWireError } {
+    if b < 0x30u8 || b > 0x39u8 {
+        fail .InvalidKerberosTime { offset }
+    }
+    b - 0x30u8
+}
+
+@inline(always)
+priv fn parse_2digits(bytes: [u8], idx: u64, offset: u64) -> u8 fails { KrbWireError } {
+    let hi: u8 = parse_ascii_digit(bytes[idx], offset)?
+    let lo: u8 = parse_ascii_digit(bytes[idx + 1u64], offset)?
+    hi * 10u8 + lo
+}
+
+/// Parse a 15-byte `YYYYMMDDHHMMSSZ` KerberosTime payload with full Gregorian calendar validation.
+pub fn KerberosTime.parse(bytes: [u8], offset: u64) -> KerberosTime fails { KrbWireError } {
+    if bytes.len() != 15u64 {
+        fail .InvalidKerberosTime { offset }
+    }
+    if bytes[14u64] != 0x5Au8 {
+        fail .InvalidKerberosTime { offset }
+    }
+    let y_hi: u16 = parse_2digits(bytes, 0u64, offset)?.to_u16()
+    let y_lo: u16 = parse_2digits(bytes, 2u64, offset)?.to_u16()
+    let year: u16 = y_hi * 100u16 + y_lo
+    let month: u8 = parse_2digits(bytes, 4u64, offset)?
+    let day: u8 = parse_2digits(bytes, 6u64, offset)?
+    let hour: u8 = parse_2digits(bytes, 8u64, offset)?
+    let minute: u8 = parse_2digits(bytes, 10u64, offset)?
+    let second: u8 = parse_2digits(bytes, 12u64, offset)?
+
+    let dim: u8 = days_in_month(year, month)
+    if dim == 0u8 || day < 1u8 || day > dim || hour > 23u8 || minute > 59u8 || second > 59u8 {
+        fail .InvalidKerberosTime { offset }
+    }
+    KerberosTime { year, month, day, hour, minute, second }
+}
+
+/// Format `KerberosTime` into its canonical 15-byte `YYYYMMDDHHMMSSZ` representation (0 heap allocs).
+pub fn KerberosTime.to_bytes(t: KerberosTime) -> [u8; 15] {
+    let y: u16 = t.year
+    [
+        0x30u8 + ((y / 1000u16) % 10u16).to_u8(),
+        0x30u8 + ((y / 100u16) % 10u16).to_u8(),
+        0x30u8 + ((y / 10u16) % 10u16).to_u8(),
+        0x30u8 + (y % 10u16).to_u8(),
+        0x30u8 + (t.month / 10u8),
+        0x30u8 + (t.month % 10u8),
+        0x30u8 + (t.day / 10u8),
+        0x30u8 + (t.day % 10u8),
+        0x30u8 + (t.hour / 10u8),
+        0x30u8 + (t.hour % 10u8),
+        0x30u8 + (t.minute / 10u8),
+        0x30u8 + (t.minute % 10u8),
+        0x30u8 + (t.second / 10u8),
+        0x30u8 + (t.second % 10u8),
+        0x5Au8,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Primitive Validators & Integer Decoders
+// ---------------------------------------------------------------------------
+
+/// Validate canonical two's-complement ASN.1 DER INTEGER value bytes (ITU-T X.690 §8.3.2).
+pub fn validate_canonical_der_int(bytes: [u8], offset: u64) fails { KrbWireError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .NonCanonicalInteger { offset }
+    }
+    if n >= 2u64 {
+        let b0: u8 = bytes[0u64]
+        let b1: u8 = bytes[1u64]
+        if (b0 == 0x00u8 && (b1 & 0x80u8) == 0u8) || (b0 == 0xFFu8 && (b1 & 0x80u8) != 0u8) {
+            fail .NonCanonicalInteger { offset }
+        }
+    }
+}
+
+/// Decode a validated canonical DER INTEGER payload into a signed `i32`.
+@overflow(wrap)
+pub fn decode_der_i32_bytes(bytes: [u8], offset: u64) -> i32 fails { KrbWireError } {
+    validate_canonical_der_int(bytes, offset)?
+    let n: u64 = bytes.len()
+    if n > 4u64 {
+        fail .IntegerOverflow { offset }
+    }
+    let acc: u32 = if (bytes[0u64] & 0x80u8) != 0u8 { 0xFFFF_FFFFu32 } else { 0u32 }
+    let i: u64 = 0u64
+    while i < n {
+        acc = (acc << 8u32) | bytes[i].to_u32()
+        i += 1u64
+    }
+    acc.to_i32()
+}
+
+/// Decode a validated canonical DER INTEGER payload into an unsigned `u32` (rejects negative values).
+@overflow(wrap)
+pub fn decode_der_u32_bytes(bytes: [u8], offset: u64) -> u32 fails { KrbWireError } {
+    validate_canonical_der_int(bytes, offset)?
+    if (bytes[0u64] & 0x80u8) != 0u8 {
+        fail .IntegerOverflow { offset }
+    }
+    let start: u64 = if bytes.len() > 1u64 && bytes[0u64] == 0u8 { 1u64 } else { 0u64 }
+    let ulen: u64 = bytes.len() - start
+    if ulen > 4u64 {
+        fail .IntegerOverflow { offset }
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < bytes.len() {
+        acc = (acc << 8u32) | bytes[i].to_u32()
+        i += 1u64
+    }
+    acc
+}
+
+/// Decode a validated canonical DER INTEGER payload into a signed `i64`.
+@overflow(wrap)
+pub fn decode_der_i64_bytes(bytes: [u8], offset: u64) -> i64 fails { KrbWireError } {
+    validate_canonical_der_int(bytes, offset)?
+    let n: u64 = bytes.len()
+    if n > 8u64 {
+        fail .IntegerOverflow { offset }
+    }
+    let acc: u64 = if (bytes[0u64] & 0x80u8) != 0u8 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        acc = (acc << 8u64) | bytes[i].to_u64()
+        i += 1u64
+    }
+    acc.to_i64()
+}
+
+/// Validate that all bytes in `bytes` belong to the IA5 (7-bit ASCII) alphabet (RFC 4120 §5.2.1).
+pub fn validate_ia5_bytes(bytes: [u8], offset: u64) fails { KrbWireError } {
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        if bytes[i] >= 0x80u8 {
+            fail .InvalidGeneralString { offset }
+        }
+        i += 1u64
+    }
+}
+
+/// Validate that all bytes in `s` belong to the IA5 (7-bit ASCII) alphabet (RFC 4120 §5.2.1).
+pub fn validate_ia5_str(s: str, offset: u64) fails { KrbWireError } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if s.byte(i) >= 0x80u8 {
+            fail .InvalidGeneralString { offset }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offset-Only Zero-Borrow ASN.1 DER Cursor (`DerCursor`)
+// ---------------------------------------------------------------------------
+
+/// Pure-index `@derive(Copy)` ASN.1 DER cursor over a caller-supplied `[u8]` slice.
+///
+/// Holds only `(pos, end, depth)` so nested views slice directly from the root `data: [u8]`
+/// with zero heap allocations and clean borrow provenance.
+@derive(Copy, Eq, Show)
+pub struct DerCursor {
+    pub pos: u64
+    pub end: u64
+    pub depth: u32
+}
+
+/// Create a root `DerCursor` spanning `0..len` at depth `0`.
+@inline(always)
+pub fn DerCursor.new(len: u64) -> DerCursor {
+    DerCursor { pos: 0u64, end: len, depth: 0u32 }
+}
+
+/// Create a bounded `DerCursor` spanning `start..end` at `depth`.
+@inline(always)
+pub fn DerCursor.slice(start: u64, end: u64, depth: u32) -> DerCursor {
+    DerCursor { pos: start, end, depth }
+}
+
+/// Create a child `DerCursor` with incremented nesting depth, enforcing `MAX_DER_DEPTH`.
+@inline(always)
+pub fn DerCursor.enter(start: u64, end: u64, parent_depth: u32) -> DerCursor fails { KrbWireError } {
+    if parent_depth >= MAX_DER_DEPTH {
+        fail .MaxDepthExceeded { depth: parent_depth }
+    }
+    DerCursor { pos: start, end, depth: parent_depth + 1u32 }
+}
+
+/// True iff all bytes in this cursor's bounds have been consumed.
+@inline(always)
+pub fn DerCursor.is_empty(c: DerCursor) -> bool {
+    c.pos >= c.end
+}
+
+/// Number of unread bytes within this cursor's bounds.
+@inline(always)
+pub fn DerCursor.remaining(c: DerCursor) -> u64 {
+    c.end - c.pos
+}
+
+/// Peek the next byte within this cursor's bounds, or `.None` at EOF.
+@inline(always)
+pub fn DerCursor.peek_byte(c: DerCursor, data: [u8]) -> Option<u8> {
+    if c.pos < c.end {
+        .Some(data[c.pos])
+    } else {
+        .None
+    }
+}
+
+/// Fail with `TrailingBytes` if unread bytes remain inside this cursor's bounds.
+@inline(always)
+pub fn DerCursor.expect_eof(c: DerCursor) fails { KrbWireError } {
+    if c.pos < c.end {
+        fail .TrailingBytes { remaining: c.end - c.pos, offset: c.pos }
+    }
+}
+
+/// Read a single byte within cursor bounds.
+@inline(always)
+priv fn DerCursor.read_u8(mut c: DerCursor, data: [u8]) -> u8 fails { KrbWireError } {
+    if c.pos >= c.end {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let b: u8 = data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+/// Decode a strict canonical DER definite length (ITU-T X.690 §10.1).
+pub fn DerCursor.read_length(mut c: DerCursor, data: [u8]) -> u64 fails { KrbWireError } {
+    let off: u64 = c.pos
+    let first: u8 = c.read_u8(data)?
+    if first < 0x80u8 {
+        return first.to_u64()
+    }
+    if first == 0x80u8 {
+        fail .IndefiniteLength { offset: off }
+    }
+    if first == 0xFFu8 {
+        fail .NonCanonicalLength { offset: off }
+    }
+    let num_octets: u64 = (first & 0x7Fu8).to_u64()
+    if num_octets > 8u64 {
+        fail .LengthOverflow { offset: off }
+    }
+    let avail: u64 = c.end - c.pos
+    if avail < num_octets {
+        fail .Truncated { needed: num_octets, available: avail }
+    }
+    if data[c.pos] == 0u8 {
+        fail .NonCanonicalLength { offset: off }
+    }
+    let len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < num_octets {
+        len = (len << 8u64) | data[c.pos + i].to_u64()
+        i += 1u64
+    }
+    c.pos += num_octets
+    if len < 0x80u64 {
+        fail .NonCanonicalLength { offset: off }
+    }
+    len
+}
+
+/// Read the next complete DER TLV span (tag + value start/end offsets in `data`).
+pub fn DerCursor.read_tlv_span(mut c: DerCursor, data: [u8]) -> DerSpan fails { KrbWireError } {
+    let start: u64 = c.pos
+    let tag_byte: u8 = c.read_u8(data)?
+    if (tag_byte & 0x1Fu8) == 0x1Fu8 {
+        fail .UnexpectedTag { expected: 0u8, actual: tag_byte, offset: start }
+    }
+    let len: u64 = c.read_length(data)?
+    let avail: u64 = c.end - c.pos
+    if avail < len {
+        fail .Truncated { needed: len, available: avail }
+    }
+    let val_start: u64 = c.pos
+    let val_end: u64 = val_start + len
+    c.pos = val_end
+    DerSpan {
+        tag: DerTag.from_byte(tag_byte),
+        tlv_start: start,
+        val_start,
+        val_end,
+    }
+}
+
+/// Read the next TLV span requiring raw tag byte `expected_tag`.
+pub fn DerCursor.read_expected_span(mut c: DerCursor, data: [u8], expected_tag: u8) -> DerSpan fails { KrbWireError } {
+    let off: u64 = c.pos
+    let .Some(b) = c.peek_byte(data) else {
+        fail .Truncated { needed: 2u64, available: 0u64 }
+    }
+    if b != expected_tag {
+        fail .UnexpectedTag { expected: expected_tag, actual: b, offset: off }
+    }
+    c.read_tlv_span(data)?
+}
+
+/// Read Universal `INTEGER` (`0x02`) as signed `i32`.
+pub fn DerCursor.read_i32(mut c: DerCursor, data: [u8]) -> i32 fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_INTEGER)?
+    decode_der_i32_bytes(data[sp.val_start..sp.val_end], sp.tlv_start)?
+}
+
+/// Read Universal `INTEGER` (`0x02`) as unsigned `u32`.
+pub fn DerCursor.read_u32(mut c: DerCursor, data: [u8]) -> u32 fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_INTEGER)?
+    decode_der_u32_bytes(data[sp.val_start..sp.val_end], sp.tlv_start)?
+}
+
+/// Read Universal `INTEGER` (`0x02`) as signed `i64`.
+pub fn DerCursor.read_i64(mut c: DerCursor, data: [u8]) -> i64 fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_INTEGER)?
+    decode_der_i64_bytes(data[sp.val_start..sp.val_end], sp.tlv_start)?
+}
+
+/// Read RFC 4120 `Microseconds` (`INTEGER (0..999999)`).
+pub fn DerCursor.read_microseconds(mut c: DerCursor, data: [u8]) -> u32 fails { KrbWireError } {
+    let val: i32 = c.read_i32(data)?
+    if val < 0i32 || val > 999_999i32 {
+        fail .InvalidMicroseconds { value: val }
+    }
+    val.to_u32()
+}
+
+/// Read Universal `BOOLEAN` (`0x01`), enforcing canonical DER (`0x00` or `0xFF`).
+pub fn DerCursor.read_bool(mut c: DerCursor, data: [u8]) -> bool fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_BOOLEAN)?
+    if sp.val_end - sp.val_start != 1u64 {
+        fail .InvalidBoolean { offset: sp.tlv_start }
+    }
+    let b: u8 = data[sp.val_start]
+    if b == 0x00u8 {
+        false
+    } else if b == 0xFFu8 {
+        true
+    } else {
+        fail .InvalidBoolean { offset: sp.tlv_start }
+    }
+}
+
+/// Validate a DER `BIT STRING` span and return `(unused_bits, payload_start, payload_end)`.
+pub fn DerCursor.read_bit_string_span(mut c: DerCursor, data: [u8]) -> (u8, u64, u64) fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_BIT_STRING)?
+    let n: u64 = sp.val_end - sp.val_start
+    if n == 0u64 {
+        fail .InvalidBitString { offset: sp.tlv_start }
+    }
+    let unused: u8 = data[sp.val_start]
+    if unused > 7u8 {
+        fail .InvalidBitString { offset: sp.tlv_start }
+    }
+    if n == 1u64 && unused != 0u8 {
+        fail .InvalidBitString { offset: sp.tlv_start }
+    }
+    if unused > 0u8 {
+        let mask: u8 = (1u8 << unused) - 1u8
+        if (data[sp.val_end - 1u64] & mask) != 0u8 {
+            fail .InvalidBitString { offset: sp.tlv_start }
+        }
+    }
+    (unused, sp.val_start + 1u64, sp.val_end)
+}
+
+/// Read Kerberos `KerberosFlags` (`BIT STRING (SIZE (32..MAX))`, RFC 4120 §5.2.8).
+pub fn DerCursor.read_kerberos_flags(mut c: DerCursor, data: [u8]) -> KerberosFlags fails { KrbWireError } {
+    let off: u64 = c.pos
+    let (unused, ps, pe): (u8, u64, u64) = c.read_bit_string_span(data)?
+    let n: u64 = pe - ps
+    if n < 4u64 {
+        fail .InvalidBitString { offset: off }
+    }
+    if n == 4u64 && unused != 0u8 {
+        fail .InvalidBitString { offset: off }
+    }
+    let raw: u32 = (data[ps].to_u32() << 24u32)
+        | (data[ps + 1u64].to_u32() << 16u32)
+        | (data[ps + 2u64].to_u32() << 8u32)
+        | data[ps + 3u64].to_u32()
+    KerberosFlags { raw }
+}
+
+/// Read Universal `OCTET STRING` (`0x04`) returning `(val_start, val_end)`.
+pub fn DerCursor.read_octet_string_span(mut c: DerCursor, data: [u8]) -> (u64, u64) fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_OCTET_STRING)?
+    (sp.val_start, sp.val_end)
+}
+
+/// Read Universal `GeneralString` (`0x1B`, IA5-validated) returning `(val_start, val_end)`.
+pub fn DerCursor.read_general_string_span(mut c: DerCursor, data: [u8]) -> (u64, u64) fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_GENERAL_STRING)?
+    validate_ia5_bytes(data[sp.val_start..sp.val_end], sp.tlv_start)?
+    (sp.val_start, sp.val_end)
+}
+
+/// Read Universal `GeneralizedTime` (`0x18`) as a calendar-validated `KerberosTime`.
+pub fn DerCursor.read_kerberos_time(mut c: DerCursor, data: [u8]) -> KerberosTime fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_GENERALIZED_TIME)?
+    KerberosTime.parse(data[sp.val_start..sp.val_end], sp.tlv_start)?
+}
+
+/// Read Universal `SEQUENCE` (`0x30`) and return a child `DerCursor`.
+pub fn DerCursor.read_sequence(mut c: DerCursor, data: [u8]) -> DerCursor fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, DER_TAG_SEQUENCE)?
+    DerCursor.enter(sp.val_start, sp.val_end, c.depth)?
+}
+
+/// Read an explicit constructed `[APPLICATION expected_num]` and return a child `DerCursor`.
+pub fn DerCursor.read_application(mut c: DerCursor, data: [u8], expected_num: u8) -> DerCursor fails { KrbWireError } {
+    let sp: DerSpan = c.read_expected_span(data, der_app_tag(expected_num))?
+    DerCursor.enter(sp.val_start, sp.val_end, c.depth)?
+}
+
+/// Read any explicit constructed `[APPLICATION 1..=30]` and return `(app_number, child_cursor)`.
+pub fn DerCursor.read_any_application(mut c: DerCursor, data: [u8]) -> (u8, DerCursor) fails { KrbWireError } {
+    let off: u64 = c.pos
+    let sp: DerSpan = c.read_tlv_span(data)?
+    if sp.tag.class != .Application {
+        fail .UnexpectedClass { expected: 1u8, actual: sp.tag.class.to_bits(), offset: off }
+    }
+    if !sp.tag.constructed {
+        fail .UnexpectedConstructed { expected: true, offset: off }
+    }
+    let child: DerCursor = DerCursor.enter(sp.val_start, sp.val_end, c.depth)?
+    (sp.tag.number, child)
+}
+
+/// Read a required explicit constructed context-specific `[expected_num]`.
+pub fn DerCursor.read_context(mut c: DerCursor, data: [u8], expected_num: u8) -> DerCursor fails { KrbWireError } {
+    let off: u64 = c.pos
+    let .Some(b) = c.peek_byte(data) else {
+        fail .MissingRequiredField { tag: expected_num, offset: off }
+    }
+    if b != der_ctx_tag(expected_num) {
+        fail .MissingRequiredField { tag: expected_num, offset: off }
+    }
+    let sp: DerSpan = c.read_tlv_span(data)?
+    DerCursor.enter(sp.val_start, sp.val_end, c.depth)?
+}
+
+/// Optionally read an explicit constructed context-specific `[expected_num]`.
+pub fn DerCursor.read_optional_context(mut c: DerCursor, data: [u8], expected_num: u8) -> Option<DerCursor> fails { KrbWireError } {
+    let .Some(b) = c.peek_byte(data) else {
+        return .None
+    }
+    if b != der_ctx_tag(expected_num) {
+        return .None
+    }
+    let sp: DerSpan = c.read_tlv_span(data)?
+    let child: DerCursor = DerCursor.enter(sp.val_start, sp.val_end, c.depth)?
+    .Some(child)
+}
+
+/// Read a required implicit primitive context-specific `[expected_num]` span.
+pub fn DerCursor.read_implicit_context_span(mut c: DerCursor, data: [u8], expected_num: u8) -> (u64, u64) fails { KrbWireError } {
+    let off: u64 = c.pos
+    let .Some(b) = c.peek_byte(data) else {
+        fail .MissingRequiredField { tag: expected_num, offset: off }
+    }
+    if b != der_ctx_primitive_tag(expected_num) {
+        fail .MissingRequiredField { tag: expected_num, offset: off }
+    }
+    let sp: DerSpan = c.read_tlv_span(data)?
+    (sp.val_start, sp.val_end)
+}
+
+/// Optionally read an implicit primitive context-specific `[expected_num]` span.
+pub fn DerCursor.read_optional_implicit_context_span(mut c: DerCursor, data: [u8], expected_num: u8) -> Option<(u64, u64)> fails { KrbWireError } {
+    let .Some(b) = c.peek_byte(data) else {
+        return .None
+    }
+    if b != der_ctx_primitive_tag(expected_num) {
+        return .None
+    }
+    let sp: DerSpan = c.read_tlv_span(data)?
+    .Some((sp.val_start, sp.val_end))
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Zero-Alloc Slice Wrapper (`DerReader`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a validated ASN.1 DER `BIT STRING`.
+@derive(Copy)
+pub struct BitStringView {
+    pub unused_bits: u8
+    pub bytes: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` ASN.1 DER reader over `[u8]`.
+@derive(Copy)
+pub struct DerReader {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Create a `DerReader` positioned at offset `0`.
+@inline(always)
+pub fn DerReader.new(data: [u8]) -> DerReader {
+    DerReader { data, cur: DerCursor.new(data.len()) }
+}
+
+@inline(always)
+pub fn DerReader.pos(r: DerReader) -> u64 {
+    r.cur.pos
+}
+
+@inline(always)
+pub fn DerReader.remaining(r: DerReader) -> u64 {
+    r.cur.remaining()
+}
+
+@inline(always)
+pub fn DerReader.is_empty(r: DerReader) -> bool {
+    r.cur.is_empty()
+}
+
+@inline(always)
+pub fn DerReader.depth(r: DerReader) -> u32 {
+    r.cur.depth
+}
+
+@inline(always)
+pub fn DerReader.peek_byte(r: DerReader) -> Option<u8> {
+    r.cur.peek_byte(r.data)
+}
+
+@inline(always)
+pub fn DerReader.peek_tag(r: DerReader) -> Option<DerTag> {
+    match r.cur.peek_byte(r.data) {
+        .Some(b) => .Some(DerTag.from_byte(b)),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn DerReader.expect_eof(r: DerReader) fails { KrbWireError } {
+    r.cur.expect_eof()?
+}
+
+pub fn DerReader.read_length(mut r: DerReader) -> u64 fails { KrbWireError } {
+    r.cur.read_length(r.data)?
+}
+
+pub fn DerReader.read_tlv(mut r: DerReader) -> DerTlv fails { KrbWireError } {
+    let sp: DerSpan = r.cur.read_tlv_span(r.data)?
+    DerTlv {
+        tag: sp.tag,
+        value: r.data[sp.val_start..sp.val_end],
+        raw: r.data[sp.tlv_start..sp.val_end],
+        offset: sp.tlv_start,
+    }
+}
+
+pub fn DerReader.read_int_bytes(mut r: DerReader) -> [u8] fails { KrbWireError } {
+    let sp: DerSpan = r.cur.read_expected_span(r.data, DER_TAG_INTEGER)?
+    let v: [u8] = r.data[sp.val_start..sp.val_end]
+    validate_canonical_der_int(v, sp.tlv_start)?
+    v
+}
+
+pub fn DerReader.read_i32(mut r: DerReader) -> i32 fails { KrbWireError } {
+    r.cur.read_i32(r.data)?
+}
+
+pub fn DerReader.read_u32(mut r: DerReader) -> u32 fails { KrbWireError } {
+    r.cur.read_u32(r.data)?
+}
+
+pub fn DerReader.read_i64(mut r: DerReader) -> i64 fails { KrbWireError } {
+    r.cur.read_i64(r.data)?
+}
+
+pub fn DerReader.read_microseconds(mut r: DerReader) -> u32 fails { KrbWireError } {
+    r.cur.read_microseconds(r.data)?
+}
+
+pub fn DerReader.read_bool(mut r: DerReader) -> bool fails { KrbWireError } {
+    r.cur.read_bool(r.data)?
+}
+
+pub fn DerReader.read_bit_string(mut r: DerReader) -> BitStringView fails { KrbWireError } {
+    let (unused, ps, pe): (u8, u64, u64) = r.cur.read_bit_string_span(r.data)?
+    BitStringView { unused_bits: unused, bytes: r.data[ps..pe] }
+}
+
+pub fn DerReader.read_kerberos_flags(mut r: DerReader) -> KerberosFlags fails { KrbWireError } {
+    r.cur.read_kerberos_flags(r.data)?
+}
+
+pub fn DerReader.read_octet_string(mut r: DerReader) -> [u8] fails { KrbWireError } {
+    let (s, e): (u64, u64) = r.cur.read_octet_string_span(r.data)?
+    r.data[s..e]
+}
+
+pub fn DerReader.read_general_string(mut r: DerReader) -> [u8] fails { KrbWireError } {
+    let (s, e): (u64, u64) = r.cur.read_general_string_span(r.data)?
+    r.data[s..e]
+}
+
+pub fn DerReader.read_kerberos_time(mut r: DerReader) -> KerberosTime fails { KrbWireError } {
+    r.cur.read_kerberos_time(r.data)?
+}
+
+pub fn DerReader.read_sequence(mut r: DerReader) -> DerReader fails { KrbWireError } {
+    let child: DerCursor = r.cur.read_sequence(r.data)?
+    DerReader { data: r.data, cur: child }
+}
+
+pub fn DerReader.read_application(mut r: DerReader, expected_num: u8) -> DerReader fails { KrbWireError } {
+    let child: DerCursor = r.cur.read_application(r.data, expected_num)?
+    DerReader { data: r.data, cur: child }
+}
+
+pub fn DerReader.read_any_application(mut r: DerReader) -> (u8, DerReader) fails { KrbWireError } {
+    let (num, child): (u8, DerCursor) = r.cur.read_any_application(r.data)?
+    (num, DerReader { data: r.data, cur: child })
+}
+
+pub fn DerReader.read_context(mut r: DerReader, expected_num: u8) -> DerReader fails { KrbWireError } {
+    let child: DerCursor = r.cur.read_context(r.data, expected_num)?
+    DerReader { data: r.data, cur: child }
+}
+
+pub fn DerReader.read_optional_context(mut r: DerReader, expected_num: u8) -> Option<DerReader> fails { KrbWireError } {
+    match r.cur.read_optional_context(r.data, expected_num)? {
+        .Some(child) => .Some(DerReader { data: r.data, cur: child }),
+        .None => .None,
+    }
+}
+
+pub fn DerReader.read_implicit_context(mut r: DerReader, expected_num: u8) -> [u8] fails { KrbWireError } {
+    let (s, e): (u64, u64) = r.cur.read_implicit_context_span(r.data, expected_num)?
+    r.data[s..e]
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ASN.1 DER Writer (`DerWriter` over `std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Canonical ASN.1 DER encoder over `std.bytes.Bytes` with in-place backpatched
+/// framing for `SEQUENCE`, `[APPLICATION N]`, and explicit `[N]` context tags.
+pub struct DerWriter {
+    priv buf: std.bytes.Bytes
+}
+
+/// Create an empty `DerWriter`.
+pub fn DerWriter.new() -> DerWriter {
+    DerWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `DerWriter` with preallocated byte capacity.
+pub fn DerWriter.with_capacity(cap: u64) -> DerWriter {
+    DerWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Current encoded byte length.
+@inline(always)
+pub fn DerWriter.len(w: DerWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Borrow the encoded DER bytes written so far.
+@inline(always)
+pub fn DerWriter.as_bytes(w: DerWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Clear the buffer for reuse without releasing capacity.
+@inline(always)
+pub fn DerWriter.clear(mut w: DerWriter) {
+    w.buf.clear()
+}
+
+/// Consume the `DerWriter` and return the owned `Vec<u8>`.
+pub fn DerWriter.finish(move w: DerWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Write a canonical DER definite length (`< 128` short form, `>= 128` minimal long form).
+pub fn DerWriter.write_length(mut w: DerWriter, len: u64) {
+    if len < 0x80u64 {
+        w.buf.push_byte(len.to_u8())
+        return
+    }
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let n: u64 = 0u64
+    let v: u64 = len
+    while v > 0u64 {
+        tmp[n] = (v & 0xFFu64).to_u8()
+        v = v >> 8u64
+        n += 1u64
+    }
+    w.buf.push_byte(0x80u8 | n.to_u8())
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        w.buf.push_byte(tmp[i])
+    }
+}
+
+/// Write a raw DER TLV (`tag`, canonical definite `length`, `value`).
+pub fn DerWriter.write_tlv(mut w: DerWriter, tag: u8, value: [u8]) {
+    w.buf.push_byte(tag)
+    w.write_length(value.len())
+    w.buf.push_bytes(value)
+}
+
+/// Begin a length-backpatched constructed tag frame; pair with `end_tag(mark)`.
+pub fn DerWriter.begin_tag(mut w: DerWriter, tag: u8) -> u64 {
+    let mark: u64 = w.buf.len()
+    w.buf.push_byte(tag)
+    w.buf.push_byte(0u8)
+    mark
+}
+
+/// Begin a Universal `SEQUENCE` (`0x30`) frame; pair with `end_tag(mark)`.
+@inline(always)
+pub fn DerWriter.begin_sequence(mut w: DerWriter) -> u64 {
+    w.begin_tag(DER_TAG_SEQUENCE)
+}
+
+/// Begin an explicit constructed `[APPLICATION app_num]` frame; pair with `end_tag(mark)`.
+@inline(always)
+pub fn DerWriter.begin_application(mut w: DerWriter, app_num: u8) -> u64 {
+    w.begin_tag(der_app_tag(app_num))
+}
+
+/// Begin an explicit constructed context-specific `[ctx_num]` frame; pair with `end_tag(mark)`.
+@inline(always)
+pub fn DerWriter.begin_context(mut w: DerWriter, ctx_num: u8) -> u64 {
+    w.begin_tag(der_ctx_tag(ctx_num))
+}
+
+/// Finish a frame opened with `begin_tag` / `begin_sequence` / `begin_application` / `begin_context`,
+/// patching its canonical DER definite length in-place.
+pub fn DerWriter.end_tag(mut w: DerWriter, mark: u64) {
+    let total_end: u64 = w.buf.len()
+    let content_start: u64 = mark + 2u64
+    let content_len: u64 = total_end - content_start
+    if content_len < 0x80u64 {
+        let patch: [u8] = w.buf.slice_mut(mark + 1u64, mark + 2u64)
+        patch[0u64] = content_len.to_u8()
+        return
+    }
+    let tmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let len_octets: u64 = 0u64
+    let v: u64 = content_len
+    while v > 0u64 {
+        tmp[len_octets] = (v & 0xFFu64).to_u8()
+        v = v >> 8u64
+        len_octets += 1u64
+    }
+    let k: u64 = 0u64
+    while k < len_octets {
+        w.buf.push_byte(0u8)
+        k += 1u64
+    }
+    let new_end: u64 = total_end + len_octets
+    let dst: [u8] = w.buf.slice_mut(mark + 1u64, new_end)
+    let i: u64 = content_len
+    while i > 0u64 {
+        i -= 1u64
+        dst[1u64 + len_octets + i] = dst[1u64 + i]
+    }
+    dst[0u64] = 0x80u8 | len_octets.to_u8()
+    let j: u64 = 0u64
+    while j < len_octets {
+        dst[1u64 + j] = tmp[len_octets - 1u64 - j]
+        j += 1u64
+    }
+}
+
+/// Write a canonical minimal two's-complement Universal `INTEGER` (`0x02`) for `i64`.
+@overflow(wrap)
+pub fn DerWriter.write_i64(mut w: DerWriter, value: i64) {
+    let bits: u64 = value.to_u64()
+    let raw: [u8; 8] = [
+        ((bits >> 56u64) & 0xFFu64).to_u8(),
+        ((bits >> 48u64) & 0xFFu64).to_u8(),
+        ((bits >> 40u64) & 0xFFu64).to_u8(),
+        ((bits >> 32u64) & 0xFFu64).to_u8(),
+        ((bits >> 24u64) & 0xFFu64).to_u8(),
+        ((bits >> 16u64) & 0xFFu64).to_u8(),
+        ((bits >> 8u64) & 0xFFu64).to_u8(),
+        (bits & 0xFFu64).to_u8(),
+    ]
+    let start: u64 = 0u64
+    while start < 7u64 {
+        let cur: u8 = raw[start]
+        let next: u8 = raw[start + 1u64]
+        if (cur == 0x00u8 && (next & 0x80u8) == 0u8) || (cur == 0xFFu8 && (next & 0x80u8) != 0u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    w.write_tlv(DER_TAG_INTEGER, raw[start..8u64])
+}
+
+/// Write a canonical Universal `INTEGER` (`0x02`) for `i32`.
+@inline(always)
+pub fn DerWriter.write_i32(mut w: DerWriter, value: i32) {
+    w.write_i64(value.to_i64())
+}
+
+/// Write a canonical non-negative Universal `INTEGER` (`0x02`) for `u32`.
+@inline(always)
+pub fn DerWriter.write_u32(mut w: DerWriter, value: u32) {
+    w.write_i64(value.to_u64().to_i64())
+}
+
+/// Write a canonical DER `BOOLEAN` (`0x01`, `0x00` or `0xFF`).
+pub fn DerWriter.write_bool(mut w: DerWriter, value: bool) {
+    w.buf.push_byte(DER_TAG_BOOLEAN)
+    w.buf.push_byte(1u8)
+    w.buf.push_byte(if value { 0xFFu8 } else { 0x00u8 })
+}
+
+/// Write a Universal `OCTET STRING` (`0x04`).
+@inline(always)
+pub fn DerWriter.write_octet_string(mut w: DerWriter, data: [u8]) {
+    w.write_tlv(DER_TAG_OCTET_STRING, data)
+}
+
+/// Write a Universal `GeneralString` (`0x1B`), validating RFC 4120 IA5 characters (`<= 0x7F`).
+pub fn DerWriter.write_general_string(mut w: DerWriter, data: [u8]) fails { KrbWireError } {
+    validate_ia5_bytes(data, w.buf.len())?
+    w.write_tlv(DER_TAG_GENERAL_STRING, data)
+}
+
+/// Write a Universal `GeneralizedTime` (`0x18`) from a validated `KerberosTime`.
+pub fn DerWriter.write_kerberos_time(mut w: DerWriter, t: KerberosTime) fails { KrbWireError } {
+    let _ = KerberosTime.new(t.year, t.month, t.day, t.hour, t.minute, t.second)?
+    let encoded: [u8; 15] = t.to_bytes()
+    w.write_tlv(DER_TAG_GENERALIZED_TIME, encoded)
+}
+
+/// Write a canonical Universal `BIT STRING` (`0x03`) with explicit `unused_bits` (`0..=7`).
+pub fn DerWriter.write_bit_string(mut w: DerWriter, unused_bits: u8, data: [u8]) fails { KrbWireError } {
+    if unused_bits > 7u8 || (data.len() == 0u64 && unused_bits != 0u8) {
+        fail .InvalidBitString { offset: w.buf.len() }
+    }
+    if unused_bits > 0u8 {
+        let mask: u8 = (1u8 << unused_bits) - 1u8
+        if (data[data.len() - 1u64] & mask) != 0u8 {
+            fail .InvalidBitString { offset: w.buf.len() }
+        }
+    }
+    w.buf.push_byte(DER_TAG_BIT_STRING)
+    w.write_length(data.len() + 1u64)
+    w.buf.push_byte(unused_bits)
+    w.buf.push_bytes(data)
+}
+
+/// Write a canonical 32-bit `KerberosFlags` (`BIT STRING`: `03 05 00 B0 B1 B2 B3`).
+pub fn DerWriter.write_kerberos_flags(mut w: DerWriter, flags: KerberosFlags) {
+    let bytes: [u8; 4] = flags.to_be_bytes()
+    w.buf.push_byte(DER_TAG_BIT_STRING)
+    w.buf.push_byte(5u8)
+    w.buf.push_byte(0u8)
+    w.buf.push_bytes(bytes)
+}
+
+/// Write `[ctx_num] INTEGER(value)` (signed `i32`).
+pub fn DerWriter.write_context_i32(mut w: DerWriter, ctx_num: u8, value: i32) {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_i32(value)
+    w.end_tag(m)
+}
+
+/// Write `[ctx_num] INTEGER(value)` (unsigned `u32`).
+pub fn DerWriter.write_context_u32(mut w: DerWriter, ctx_num: u8, value: u32) {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_u32(value)
+    w.end_tag(m)
+}
+
+/// Write `[ctx_num] OCTET STRING(data)`.
+pub fn DerWriter.write_context_octet_string(mut w: DerWriter, ctx_num: u8, data: [u8]) {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_octet_string(data)
+    w.end_tag(m)
+}
+
+/// Write `[ctx_num] GeneralString(data)`.
+pub fn DerWriter.write_context_general_string(mut w: DerWriter, ctx_num: u8, data: [u8]) fails { KrbWireError } {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_general_string(data)?
+    w.end_tag(m)
+}
+
+/// Write `[ctx_num] GeneralizedTime(t)`.
+pub fn DerWriter.write_context_kerberos_time(mut w: DerWriter, ctx_num: u8, t: KerberosTime) fails { KrbWireError } {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_kerberos_time(t)?
+    w.end_tag(m)
+}
+
+/// Write `[ctx_num] BIT STRING(flags)`.
+pub fn DerWriter.write_context_kerberos_flags(mut w: DerWriter, ctx_num: u8, flags: KerberosFlags) {
+    let m: u64 = w.begin_context(ctx_num)
+    w.write_kerberos_flags(flags)
+    w.end_tag(m)
+}

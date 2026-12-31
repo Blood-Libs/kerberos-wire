@@ -1,0 +1,593 @@
+/// Canonical RFC 4120 Kerberos v5 ASN.1/DER wire encoders.
+///
+/// Emits strict canonical DER (ITU-T X.690) 100% deserializable by `Devolutions/picky-rs`
+/// (`picky-krb 0.14.0` + `picky-asn1-der 0.5`) and MIT/Heimdal/Windows KDCs.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// Core Structure Writers
+// ---------------------------------------------------------------------------
+
+/// Write a `PrincipalName` (`SEQUENCE { [0] name-type, [1] SEQUENCE OF KerberosString }`).
+pub fn write_principal_name(mut w: DerWriter, p: PrincipalName) fails { KrbWireError } {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, p.name_type.to_i32())
+
+    let m_c1: u64 = w.begin_context(1u8)
+    let m_names: u64 = w.begin_sequence()
+    let i: u64 = 0u64
+    let n: u64 = p.name_string.len()
+    while i < n {
+        let comp: view str = p.name_string[i]
+        w.write_general_string(comp)?
+        i += 1u64
+    }
+    w.end_tag(m_names)
+    w.end_tag(m_c1)
+    w.end_tag(m_seq)
+}
+
+/// Write `EncryptedData` (`SEQUENCE { [0] etype, [1] kvno OPTIONAL, [2] cipher }`).
+pub fn write_encrypted_data(mut w: DerWriter, ed: EncryptedData) {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, ed.etype)
+    if ed.kvno is .Some(kv) {
+        w.write_context_u32(1u8, kv)
+    }
+    w.write_context_octet_string(2u8, ed.cipher.view_of())
+    w.end_tag(m_seq)
+}
+
+/// Write `EncryptionKey` (`SEQUENCE { [0] keytype, [1] keyvalue }`).
+pub fn write_encryption_key(mut w: DerWriter, key: EncryptionKey) {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, key.keytype)
+    w.write_context_octet_string(1u8, key.keyvalue.view_of())
+    w.end_tag(m_seq)
+}
+
+/// Write `Checksum` (`SEQUENCE { [0] cksumtype, [1] checksum }`).
+pub fn write_checksum(mut w: DerWriter, cksum: Checksum) {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, cksum.cksumtype)
+    w.write_context_octet_string(1u8, cksum.checksum.view_of())
+    w.end_tag(m_seq)
+}
+
+/// Write `HostAddress` (`SEQUENCE { [0] addr-type, [1] address }`).
+pub fn write_host_address(mut w: DerWriter, addr: HostAddress) {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, addr.addr_type)
+    w.write_context_octet_string(1u8, addr.address.view_of())
+    w.end_tag(m_seq)
+}
+
+/// Write `HostAddresses` (`SEQUENCE OF HostAddress`).
+pub fn write_host_addresses(mut w: DerWriter, addrs: [HostAddress]) {
+    let m_seq: u64 = w.begin_sequence()
+    let i: u64 = 0u64
+    let n: u64 = addrs.len()
+    while i < n {
+        write_host_address(mut w, addrs[i])
+        i += 1u64
+    }
+    w.end_tag(m_seq)
+}
+
+/// Write `PA-DATA` (`SEQUENCE { [1] padata-type, [2] padata-value }`).
+pub fn write_padata(mut w: DerWriter, pa: PaData) {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(1u8, pa.padata_type)
+    w.write_context_octet_string(2u8, pa.padata_value.view_of())
+    w.end_tag(m_seq)
+}
+
+/// Write `SEQUENCE OF PA-DATA`.
+pub fn write_padata_seq(mut w: DerWriter, list: [PaData]) {
+    let m_seq: u64 = w.begin_sequence()
+    let i: u64 = 0u64
+    let n: u64 = list.len()
+    while i < n {
+        write_padata(mut w, list[i])
+        i += 1u64
+    }
+    w.end_tag(m_seq)
+}
+
+/// Write `AuthorizationData` (`SEQUENCE OF SEQUENCE { [0] ad-type, [1] ad-data }`).
+pub fn write_authorization_data(mut w: DerWriter, list: [AuthorizationDataElement]) {
+    let m_seq: u64 = w.begin_sequence()
+    let i: u64 = 0u64
+    let n: u64 = list.len()
+    while i < n {
+        let m_elem: u64 = w.begin_sequence()
+        w.write_context_i32(0u8, list[i].ad_type)
+        w.write_context_octet_string(1u8, list[i].ad_data.view_of())
+        w.end_tag(m_elem)
+        i += 1u64
+    }
+    w.end_tag(m_seq)
+}
+
+/// Write `[APPLICATION 1] Ticket`.
+pub fn write_ticket(mut w: DerWriter, tkt: Ticket) fails { KrbWireError } {
+    if tkt.tkt_vno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: tkt.tkt_vno }
+    }
+    let m_app: u64 = w.begin_application(APP_TICKET)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, tkt.tkt_vno)
+    w.write_context_general_string(1u8, tkt.realm.value)?
+
+    let m_c2: u64 = w.begin_context(2u8)
+    write_principal_name(mut w, tkt.sname)?
+    w.end_tag(m_c2)
+
+    let m_c3: u64 = w.begin_context(3u8)
+    write_encrypted_data(mut w, tkt.enc_part)
+    w.end_tag(m_c3)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `KDC-REQ-BODY`.
+pub fn write_kdc_req_body(mut w: DerWriter, body: KdcReqBody) fails { KrbWireError } {
+    let m_seq: u64 = w.begin_sequence()
+
+    w.write_context_kerberos_flags(0u8, body.kdc_options)
+
+    if body.cname is .Some(cn) {
+        let m_c1: u64 = w.begin_context(1u8)
+        write_principal_name(mut w, cn)?
+        w.end_tag(m_c1)
+    }
+
+    w.write_context_general_string(2u8, body.realm.value)?
+
+    if body.sname is .Some(sn) {
+        let m_c3: u64 = w.begin_context(3u8)
+        write_principal_name(mut w, sn)?
+        w.end_tag(m_c3)
+    }
+
+    if body.from is .Some(ft) {
+        w.write_context_kerberos_time(4u8, ft)?
+    }
+
+    w.write_context_kerberos_time(5u8, body.till)?
+
+    if body.rtime is .Some(rt) {
+        w.write_context_kerberos_time(6u8, rt)?
+    }
+
+    w.write_context_u32(7u8, body.nonce)
+
+    let m_c8: u64 = w.begin_context(8u8)
+    let m_et: u64 = w.begin_sequence()
+    let ei: u64 = 0u64
+    let en: u64 = body.etype.len()
+    while ei < en {
+        w.write_i32(body.etype[ei])
+        ei += 1u64
+    }
+    w.end_tag(m_et)
+    w.end_tag(m_c8)
+
+    if !body.addresses.is_empty() {
+        let m_c9: u64 = w.begin_context(9u8)
+        write_host_addresses(mut w, body.addresses.view_of())
+        w.end_tag(m_c9)
+    }
+
+    if body.enc_authorization_data is .Some(ead) {
+        let m_c10: u64 = w.begin_context(10u8)
+        write_encrypted_data(mut w, ead)
+        w.end_tag(m_c10)
+    }
+
+    if !body.additional_tickets.is_empty() {
+        let m_c11: u64 = w.begin_context(11u8)
+        let m_tkts: u64 = w.begin_sequence()
+        let ti: u64 = 0u64
+        let tn: u64 = body.additional_tickets.len()
+        while ti < tn {
+            write_ticket(mut w, body.additional_tickets[ti])?
+            ti += 1u64
+        }
+        w.end_tag(m_tkts)
+        w.end_tag(m_c11)
+    }
+
+    w.end_tag(m_seq)
+}
+
+/// Write `KRB-SAFE-BODY`.
+pub fn write_krb_safe_body(mut w: DerWriter, body: KrbSafeBody) fails { KrbWireError } {
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_octet_string(0u8, body.user_data.view_of())
+
+    if body.timestamp is .Some(ts) {
+        w.write_context_kerberos_time(1u8, ts)?
+    }
+    if body.usec is .Some(u) {
+        if u > 999_999u32 {
+            fail .InvalidMicroseconds { value: u.to_i32() }
+        }
+        w.write_context_u32(2u8, u)
+    }
+    if body.seq_number is .Some(sn) {
+        w.write_context_u32(3u8, sn)
+    }
+
+    let m_c4: u64 = w.begin_context(4u8)
+    write_host_address(mut w, body.s_address)
+    w.end_tag(m_c4)
+
+    if body.r_address is .Some(ra) {
+        let m_c5: u64 = w.begin_context(5u8)
+        write_host_address(mut w, ra)
+        w.end_tag(m_c5)
+    }
+    w.end_tag(m_seq)
+}
+
+// ---------------------------------------------------------------------------
+// Message Writers
+// ---------------------------------------------------------------------------
+
+priv fn write_kdc_req_with_app(mut w: DerWriter, req: KdcReq, app_tag: u8, expected_msg_type: i32) fails { KrbWireError } {
+    if req.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: req.pvno }
+    }
+    if req.msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type: req.msg_type }
+    }
+    let m_app: u64 = w.begin_application(app_tag)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(1u8, req.pvno)
+    w.write_context_i32(2u8, req.msg_type)
+    if !req.padata.is_empty() {
+        let m_c3: u64 = w.begin_context(3u8)
+        write_padata_seq(mut w, req.padata.view_of())
+        w.end_tag(m_c3)
+    }
+    let m_c4: u64 = w.begin_context(4u8)
+    write_kdc_req_body(mut w, req.req_body)?
+    w.end_tag(m_c4)
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+priv fn write_kdc_rep_with_app(mut w: DerWriter, rep: KdcRep, app_tag: u8, expected_msg_type: i32) fails { KrbWireError } {
+    if rep.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: rep.pvno }
+    }
+    if rep.msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type: rep.msg_type }
+    }
+    let m_app: u64 = w.begin_application(app_tag)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, rep.pvno)
+    w.write_context_i32(1u8, rep.msg_type)
+    if !rep.padata.is_empty() {
+        let m_c2: u64 = w.begin_context(2u8)
+        write_padata_seq(mut w, rep.padata.view_of())
+        w.end_tag(m_c2)
+    }
+    w.write_context_general_string(3u8, rep.crealm.value)?
+
+    let m_c4: u64 = w.begin_context(4u8)
+    write_principal_name(mut w, rep.cname)?
+    w.end_tag(m_c4)
+
+    let m_c5: u64 = w.begin_context(5u8)
+    write_ticket(mut w, rep.ticket)?
+    w.end_tag(m_c5)
+
+    let m_c6: u64 = w.begin_context(6u8)
+    write_encrypted_data(mut w, rep.enc_part)
+    w.end_tag(m_c6)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 10] AS-REQ` into a `DerWriter`.
+pub fn write_as_req(mut w: DerWriter, req: KdcReq) fails { KrbWireError } {
+    write_kdc_req_with_app(mut w, req, APP_AS_REQ, MSG_TYPE_AS_REQ)?
+}
+
+/// Write `[APPLICATION 11] AS-REP` into a `DerWriter`.
+pub fn write_as_rep(mut w: DerWriter, rep: KdcRep) fails { KrbWireError } {
+    write_kdc_rep_with_app(mut w, rep, APP_AS_REP, MSG_TYPE_AS_REP)?
+}
+
+/// Write `[APPLICATION 12] TGS-REQ` into a `DerWriter`.
+pub fn write_tgs_req(mut w: DerWriter, req: KdcReq) fails { KrbWireError } {
+    write_kdc_req_with_app(mut w, req, APP_TGS_REQ, MSG_TYPE_TGS_REQ)?
+}
+
+/// Write `[APPLICATION 13] TGS-REP` into a `DerWriter`.
+pub fn write_tgs_rep(mut w: DerWriter, rep: KdcRep) fails { KrbWireError } {
+    write_kdc_rep_with_app(mut w, rep, APP_TGS_REP, MSG_TYPE_TGS_REP)?
+}
+
+/// Write `[APPLICATION 14] AP-REQ` into a `DerWriter`.
+pub fn write_ap_req(mut w: DerWriter, req: ApReq) fails { KrbWireError } {
+    if req.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: req.pvno }
+    }
+    if req.msg_type != MSG_TYPE_AP_REQ {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REQ, msg_type: req.msg_type }
+    }
+    let m_app: u64 = w.begin_application(APP_AP_REQ)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, req.pvno)
+    w.write_context_i32(1u8, req.msg_type)
+    w.write_context_kerberos_flags(2u8, req.ap_options)
+
+    let m_c3: u64 = w.begin_context(3u8)
+    write_ticket(mut w, req.ticket)?
+    w.end_tag(m_c3)
+
+    let m_c4: u64 = w.begin_context(4u8)
+    write_encrypted_data(mut w, req.authenticator)
+    w.end_tag(m_c4)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 15] AP-REP` into a `DerWriter`.
+pub fn write_ap_rep(mut w: DerWriter, rep: ApRep) fails { KrbWireError } {
+    if rep.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: rep.pvno }
+    }
+    if rep.msg_type != MSG_TYPE_AP_REP {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REP, msg_type: rep.msg_type }
+    }
+    let m_app: u64 = w.begin_application(APP_AP_REP)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, rep.pvno)
+    w.write_context_i32(1u8, rep.msg_type)
+
+    let m_c2: u64 = w.begin_context(2u8)
+    write_encrypted_data(mut w, rep.enc_part)
+    w.end_tag(m_c2)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 20] KRB-SAFE` into a `DerWriter`.
+pub fn write_krb_safe(mut w: DerWriter, msg: KrbSafe) fails { KrbWireError } {
+    if msg.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: msg.pvno }
+    }
+    if msg.msg_type != MSG_TYPE_KRB_SAFE {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_SAFE, msg_type: msg.msg_type }
+    }
+    let m_app: u64 = w.begin_application(APP_KRB_SAFE)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, msg.pvno)
+    w.write_context_i32(1u8, msg.msg_type)
+
+    let m_c2: u64 = w.begin_context(2u8)
+    write_krb_safe_body(mut w, msg.safe_body)?
+    w.end_tag(m_c2)
+
+    let m_c3: u64 = w.begin_context(3u8)
+    write_checksum(mut w, msg.cksum)
+    w.end_tag(m_c3)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 21] KRB-PRIV` into a `DerWriter`.
+pub fn write_krb_priv(mut w: DerWriter, msg: KrbPriv) fails { KrbWireError } {
+    if msg.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: msg.pvno }
+    }
+    if msg.msg_type != MSG_TYPE_KRB_PRIV {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_PRIV, msg_type: msg.msg_type }
+    }
+    let m_app: u64 = w.begin_application(APP_KRB_PRIV)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, msg.pvno)
+    w.write_context_i32(1u8, msg.msg_type)
+
+    // RFC 4120 §5.7.1: NOTE no [2] tag.
+    let m_c3: u64 = w.begin_context(3u8)
+    write_encrypted_data(mut w, msg.enc_part)
+    w.end_tag(m_c3)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 22] KRB-CRED` into a `DerWriter`.
+pub fn write_krb_cred(mut w: DerWriter, msg: KrbCred) fails { KrbWireError } {
+    if msg.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: msg.pvno }
+    }
+    if msg.msg_type != MSG_TYPE_KRB_CRED {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_CRED, msg_type: msg.msg_type }
+    }
+    let m_app: u64 = w.begin_application(APP_KRB_CRED)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, msg.pvno)
+    w.write_context_i32(1u8, msg.msg_type)
+
+    let m_c2: u64 = w.begin_context(2u8)
+    let m_tkts: u64 = w.begin_sequence()
+    let i: u64 = 0u64
+    let n: u64 = msg.tickets.len()
+    while i < n {
+        write_ticket(mut w, msg.tickets[i])?
+        i += 1u64
+    }
+    w.end_tag(m_tkts)
+    w.end_tag(m_c2)
+
+    let m_c3: u64 = w.begin_context(3u8)
+    write_encrypted_data(mut w, msg.enc_part)
+    w.end_tag(m_c3)
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+/// Write `[APPLICATION 30] KRB-ERROR` into a `DerWriter`.
+pub fn write_krb_error(mut w: DerWriter, err: KrbError) fails { KrbWireError } {
+    if err.pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: err.pvno }
+    }
+    if err.msg_type != MSG_TYPE_KRB_ERROR {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_ERROR, msg_type: err.msg_type }
+    }
+    if err.susec > 999_999u32 {
+        fail .InvalidMicroseconds { value: err.susec.to_i32() }
+    }
+    let m_app: u64 = w.begin_application(APP_KRB_ERROR)
+    let m_seq: u64 = w.begin_sequence()
+    w.write_context_i32(0u8, err.pvno)
+    w.write_context_i32(1u8, err.msg_type)
+
+    if err.ctime is .Some(ct) {
+        w.write_context_kerberos_time(2u8, ct)?
+    }
+    if err.cusec is .Some(cu) {
+        if cu > 999_999u32 {
+            fail .InvalidMicroseconds { value: cu.to_i32() }
+        }
+        w.write_context_u32(3u8, cu)
+    }
+
+    w.write_context_kerberos_time(4u8, err.stime)?
+    w.write_context_u32(5u8, err.susec)
+    w.write_context_i32(6u8, err.error_code)
+
+    if err.crealm is .Some(cr) {
+        w.write_context_general_string(7u8, cr.value)?
+    }
+    if err.cname is .Some(cn) {
+        let m_c8: u64 = w.begin_context(8u8)
+        write_principal_name(mut w, cn)?
+        w.end_tag(m_c8)
+    }
+
+    w.write_context_general_string(9u8, err.realm.value)?
+
+    let m_c10: u64 = w.begin_context(10u8)
+    write_principal_name(mut w, err.sname)?
+    w.end_tag(m_c10)
+
+    if err.e_text is .Some(et) {
+        w.write_context_general_string(11u8, et)?
+    }
+    if err.e_data is .Some(ed) {
+        w.write_context_octet_string(12u8, ed.view_of())
+    }
+
+    w.end_tag(m_seq)
+    w.end_tag(m_app)
+}
+
+// ---------------------------------------------------------------------------
+// Public One-Shot Canonical DER Encoders (`Vec<u8>`)
+// ---------------------------------------------------------------------------
+
+/// Encode a `[APPLICATION 1] Ticket` to canonical DER bytes.
+pub fn encode_ticket(tkt: Ticket) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_ticket(mut w, tkt)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 10] AS-REQ` to canonical DER bytes.
+pub fn encode_as_req(req: KdcReq) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_as_req(mut w, req)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 11] AS-REP` to canonical DER bytes.
+pub fn encode_as_rep(rep: KdcRep) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(512u64)
+    write_as_rep(mut w, rep)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 12] TGS-REQ` to canonical DER bytes.
+pub fn encode_tgs_req(req: KdcReq) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(512u64)
+    write_tgs_req(mut w, req)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 13] TGS-REP` to canonical DER bytes.
+pub fn encode_tgs_rep(rep: KdcRep) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(512u64)
+    write_tgs_rep(mut w, rep)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 14] AP-REQ` to canonical DER bytes.
+pub fn encode_ap_req(req: ApReq) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(512u64)
+    write_ap_req(mut w, req)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 15] AP-REP` to canonical DER bytes.
+pub fn encode_ap_rep(rep: ApRep) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_ap_rep(mut w, rep)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 20] KRB-SAFE` to canonical DER bytes.
+pub fn encode_krb_safe(msg: KrbSafe) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_krb_safe(mut w, msg)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 21] KRB-PRIV` to canonical DER bytes.
+pub fn encode_krb_priv(msg: KrbPriv) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_krb_priv(mut w, msg)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 22] KRB-CRED` to canonical DER bytes.
+pub fn encode_krb_cred(msg: KrbCred) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(512u64)
+    write_krb_cred(mut w, msg)?
+    w.finish()
+}
+
+/// Encode an `[APPLICATION 30] KRB-ERROR` to canonical DER bytes.
+pub fn encode_krb_error(err: KrbError) -> Vec<u8> fails { KrbWireError } {
+    let w: DerWriter = DerWriter.with_capacity(256u64)
+    write_krb_error(mut w, err)?
+    w.finish()
+}
+
+/// Encode any `KrbMessage` variant to canonical DER bytes.
+pub fn encode_message(msg: KrbMessage) -> Vec<u8> fails { KrbWireError } {
+    match msg {
+        .AsReq { msg: m } => encode_as_req(m)?,
+        .AsRep { msg: m } => encode_as_rep(m)?,
+        .TgsReq { msg: m } => encode_tgs_req(m)?,
+        .TgsRep { msg: m } => encode_tgs_rep(m)?,
+        .ApReq { msg: m } => encode_ap_req(m)?,
+        .ApRep { msg: m } => encode_ap_rep(m)?,
+        .KrbSafe { msg: m } => encode_krb_safe(m)?,
+        .KrbPriv { msg: m } => encode_krb_priv(m)?,
+        .KrbCred { msg: m } => encode_krb_cred(m)?,
+        .KrbError { msg: m } => encode_krb_error(m)?,
+    }
+}

@@ -1,0 +1,1164 @@
+/// Zero-allocation `@derive(Copy)` views and streaming iterators for RFC 4120 Kerberos v5 messages.
+///
+/// Every view and iterator operates directly on borrowed `[u8]` DER slices with **0 heap allocations**
+/// (proven under `@budget(max_heap_allocs: 0)` in BIR VM tests and full benchmark runs).
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Primitive Structure Views & Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc streaming iterator over `PrincipalName.name-string` (`SEQUENCE OF KerberosString`).
+@derive(Copy)
+pub struct PrincipalNameIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Yield the next IA5-validated principal name component slice, or `.None` at end of sequence.
+pub fn PrincipalNameIter.next(mut it: PrincipalNameIter) -> Option<[u8]> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    let (s, e): (u64, u64) = it.cur.read_general_string_span(it.data)?
+    .Some(it.data[s..e])
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.2 `PrincipalName`.
+@derive(Copy)
+pub struct PrincipalNameView {
+    pub name_type: NameType
+    priv raw_components: [u8]
+    priv depth: u32
+}
+
+/// Create a fresh zero-alloc iterator over this principal's `name-string` components.
+@inline(always)
+pub fn PrincipalNameView.components(v: PrincipalNameView) -> PrincipalNameIter {
+    PrincipalNameIter {
+        data: v.raw_components,
+        cur: DerCursor.slice(0u64, v.raw_components.len(), v.depth),
+    }
+}
+
+/// Parse a zero-alloc `PrincipalNameView` from `(data, mut cur)`.
+pub fn parse_principal_name_view(data: [u8], mut cur: DerCursor) -> PrincipalNameView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let nt_raw: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let names_seq: DerCursor = c1.read_sequence(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    PrincipalNameView {
+        name_type: NameType.from_i32(nt_raw),
+        raw_components: data[names_seq.pos..names_seq.end],
+        depth: names_seq.depth,
+    }
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.9 `EncryptedData`.
+@derive(Copy)
+pub struct EncryptedDataView {
+    pub etype: i32
+    pub kvno: Option<u32>
+    pub cipher: [u8]
+}
+
+/// Parse a zero-alloc `EncryptedDataView` from `(data, mut cur)`.
+pub fn parse_encrypted_data_view(data: [u8], mut cur: DerCursor) -> EncryptedDataView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let etype: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let kvno: Option<u32> = match seq.read_optional_context(data, 1u8)? {
+        .Some(c1_in) => {
+            let c1: DerCursor = c1_in
+            let v: u32 = c1.read_u32(data)?
+            c1.expect_eof()?
+            .Some(v)
+        },
+        .None => .None,
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let (cs, ce): (u64, u64) = c2.read_octet_string_span(data)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    EncryptedDataView { etype, kvno, cipher: data[cs..ce] }
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.9 `Checksum`.
+@derive(Copy)
+pub struct ChecksumView {
+    pub cksumtype: i32
+    pub checksum: [u8]
+}
+
+/// Parse a zero-alloc `ChecksumView` from `(data, mut cur)`.
+pub fn parse_checksum_view(data: [u8], mut cur: DerCursor) -> ChecksumView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let cksumtype: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (cs, ce): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    ChecksumView { cksumtype, checksum: data[cs..ce] }
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.5 `HostAddress`.
+@derive(Copy)
+pub struct HostAddressView {
+    pub addr_type: i32
+    pub address: [u8]
+}
+
+/// Parse a zero-alloc `HostAddressView` from `(data, mut cur)`.
+pub fn parse_host_address_view(data: [u8], mut cur: DerCursor) -> HostAddressView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let addr_type: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (as_, ae): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    HostAddressView { addr_type, address: data[as_..ae] }
+}
+
+/// Zero-alloc streaming iterator over `HostAddresses` (`SEQUENCE OF HostAddress`).
+@derive(Copy)
+pub struct HostAddressIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Yield the next `HostAddressView`, or `.None` at end of sequence.
+pub fn HostAddressIter.next(mut it: HostAddressIter) -> Option<HostAddressView> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    .Some(parse_host_address_view(it.data, mut it.cur)?)
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.7 `PA-DATA`.
+@derive(Copy)
+pub struct PaDataView {
+    pub padata_type: i32
+    pub padata_value: [u8]
+}
+
+/// Parse a zero-alloc `PaDataView` from `(data, mut cur)`.
+pub fn parse_padata_view(data: [u8], mut cur: DerCursor) -> PaDataView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let padata_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let (ps, pe): (u64, u64) = c2.read_octet_string_span(data)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    PaDataView { padata_type, padata_value: data[ps..pe] }
+}
+
+/// Zero-alloc streaming iterator over `SEQUENCE OF PA-DATA`.
+@derive(Copy)
+pub struct PaDataIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Yield the next `PaDataView`, or `.None` at end of sequence.
+pub fn PaDataIter.next(mut it: PaDataIter) -> Option<PaDataView> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    .Some(parse_padata_view(it.data, mut it.cur)?)
+}
+
+/// Zero-alloc streaming iterator over `SEQUENCE OF Int32` (`KDC-REQ-BODY.etype`).
+@derive(Copy)
+pub struct EtypeIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Yield the next encryption type `i32`, or `.None` at end of sequence.
+pub fn EtypeIter.next(mut it: EtypeIter) -> Option<i32> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    .Some(it.cur.read_i32(it.data)?)
+}
+
+/// Zero-alloc view of RFC 4120 §5.2.6 `AuthorizationDataElement`.
+@derive(Copy)
+pub struct AuthorizationDataView {
+    pub ad_type: i32
+    pub ad_data: [u8]
+}
+
+/// Zero-alloc streaming iterator over `AuthorizationData`.
+@derive(Copy)
+pub struct AuthorizationDataIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Create an `AuthorizationDataIter` over the DER encoding of `AuthorizationData`.
+pub fn AuthorizationDataIter.parse(data: [u8]) -> AuthorizationDataIter fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let seq: DerCursor = cur.read_sequence(data)?
+    cur.expect_eof()?
+    AuthorizationDataIter {
+        data: data[seq.pos..seq.end],
+        cur: DerCursor.slice(0u64, seq.end - seq.pos, seq.depth),
+    }
+}
+
+/// Yield the next `AuthorizationDataView`, or `.None` at end of sequence.
+pub fn AuthorizationDataIter.next(mut it: AuthorizationDataIter) -> Option<AuthorizationDataView> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    let seq: DerCursor = it.cur.read_sequence(it.data)?
+    let c0: DerCursor = seq.read_context(it.data, 0u8)?
+    let ad_type: i32 = c0.read_i32(it.data)?
+    c0.expect_eof()?
+    let c1: DerCursor = seq.read_context(it.data, 1u8)?
+    let (ds, de): (u64, u64) = c1.read_octet_string_span(it.data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+    .Some(AuthorizationDataView { ad_type, ad_data: it.data[ds..de] })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc TicketView & TicketIter
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view of RFC 4120 §5.3 `[APPLICATION 1] Ticket`.
+pub struct TicketView {
+    pub tkt_vno: i32
+    pub realm: [u8]
+    pub sname: PrincipalNameView
+    pub enc_part: EncryptedDataView
+}
+
+/// Parse a zero-alloc `TicketView` from `(data, mut cur)`.
+pub fn parse_ticket_view(data: [u8], mut cur: DerCursor) -> TicketView fails { KrbWireError } {
+    let app: DerCursor = cur.read_application(data, APP_TICKET)?
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let tkt_vno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if tkt_vno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: tkt_vno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (rs, re): (u64, u64) = c1.read_general_string_span(data)?
+    c1.expect_eof()?
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let sname: PrincipalNameView = parse_principal_name_view(data, mut c2)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedDataView = parse_encrypted_data_view(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    TicketView { tkt_vno, realm: data[rs..re], sname, enc_part }
+}
+
+/// Parse a standalone zero-alloc `TicketView` from raw DER bytes.
+pub fn TicketView.parse(data: [u8]) -> TicketView fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let tv: TicketView = parse_ticket_view(data, mut cur)?
+    cur.expect_eof()?
+    tv
+}
+
+/// Zero-alloc streaming iterator over `SEQUENCE OF Ticket`.
+@derive(Copy)
+pub struct TicketIter {
+    priv data: [u8]
+    priv cur: DerCursor
+}
+
+/// Yield the next `TicketView`, or `.None` at end of sequence.
+pub fn TicketIter.next(mut it: TicketIter) -> Option<TicketView> fails { KrbWireError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    .Some(parse_ticket_view(it.data, mut it.cur)?)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Core Message Views
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view of RFC 4120 §5.4.1 `KDC-REQ-BODY`.
+pub struct KdcReqBodyView {
+    pub kdc_options: KerberosFlags
+    pub cname: Option<PrincipalNameView>
+    pub realm: [u8]
+    pub sname: Option<PrincipalNameView>
+    pub from: Option<KerberosTime>
+    pub till: KerberosTime
+    pub rtime: Option<KerberosTime>
+    pub nonce: u32
+    priv raw_etypes: [u8]
+    priv raw_addresses: Option<[u8]>
+    pub enc_authorization_data: Option<EncryptedDataView>
+    priv raw_additional_tickets: Option<[u8]>
+    priv body_depth: u32
+}
+
+/// Zero-alloc iterator over the requested encryption types (`etype`).
+@inline(always)
+pub fn KdcReqBodyView.etypes(b: KdcReqBodyView) -> EtypeIter {
+    EtypeIter {
+        data: b.raw_etypes,
+        cur: DerCursor.slice(0u64, b.raw_etypes.len(), b.body_depth + 1u32),
+    }
+}
+
+/// Zero-alloc iterator over optional `addresses` (`HostAddresses`; yields empty if omitted).
+@inline(always)
+pub fn KdcReqBodyView.addresses(b: KdcReqBodyView) -> HostAddressIter {
+    match b.raw_addresses {
+        .Some(raw) => HostAddressIter {
+            data: raw,
+            cur: DerCursor.slice(0u64, raw.len(), b.body_depth + 1u32),
+        },
+        .None => HostAddressIter { data: [], cur: DerCursor.new(0u64) },
+    }
+}
+
+/// True iff optional `[9] addresses` was present on the wire.
+@inline(always)
+pub fn KdcReqBodyView.has_addresses(b: KdcReqBodyView) -> bool {
+    b.raw_addresses.is_some()
+}
+
+/// Zero-alloc iterator over optional `additional-tickets` (`SEQUENCE OF Ticket`).
+@inline(always)
+pub fn KdcReqBodyView.additional_tickets(b: KdcReqBodyView) -> TicketIter {
+    match b.raw_additional_tickets {
+        .Some(raw) => TicketIter {
+            data: raw,
+            cur: DerCursor.slice(0u64, raw.len(), b.body_depth + 1u32),
+        },
+        .None => TicketIter { data: [], cur: DerCursor.new(0u64) },
+    }
+}
+
+/// True iff optional `[11] additional-tickets` was present on the wire.
+@inline(always)
+pub fn KdcReqBodyView.has_additional_tickets(b: KdcReqBodyView) -> bool {
+    b.raw_additional_tickets.is_some()
+}
+
+/// Zero-alloc view of `KDC-REQ` (`AS-REQ` or `TGS-REQ`).
+pub struct KdcReqView {
+    pub pvno: i32
+    pub msg_type: i32
+    priv raw_padata: Option<[u8]>
+    priv padata_depth: u32
+    pub req_body: KdcReqBodyView
+}
+
+/// Zero-alloc iterator over optional `padata` (`SEQUENCE OF PA-DATA`).
+@inline(always)
+pub fn KdcReqView.padata(v: KdcReqView) -> PaDataIter {
+    match v.raw_padata {
+        .Some(raw) => PaDataIter {
+            data: raw,
+            cur: DerCursor.slice(0u64, raw.len(), v.padata_depth),
+        },
+        .None => PaDataIter { data: [], cur: DerCursor.new(0u64) },
+    }
+}
+
+/// True iff optional `[3] padata` was present on the wire.
+@inline(always)
+pub fn KdcReqView.has_padata(v: KdcReqView) -> bool {
+    v.raw_padata.is_some()
+}
+
+/// Zero-alloc view of `KDC-REP` (`AS-REP` or `TGS-REP`).
+pub struct KdcRepView {
+    pub pvno: i32
+    pub msg_type: i32
+    priv raw_padata: Option<[u8]>
+    priv padata_depth: u32
+    pub crealm: [u8]
+    pub cname: PrincipalNameView
+    pub ticket: TicketView
+    pub enc_part: EncryptedDataView
+}
+
+/// Zero-alloc iterator over optional `padata` (`SEQUENCE OF PA-DATA`).
+@inline(always)
+pub fn KdcRepView.padata(v: KdcRepView) -> PaDataIter {
+    match v.raw_padata {
+        .Some(raw) => PaDataIter {
+            data: raw,
+            cur: DerCursor.slice(0u64, raw.len(), v.padata_depth),
+        },
+        .None => PaDataIter { data: [], cur: DerCursor.new(0u64) },
+    }
+}
+
+/// True iff optional `[2] padata` was present on the wire.
+@inline(always)
+pub fn KdcRepView.has_padata(v: KdcRepView) -> bool {
+    v.raw_padata.is_some()
+}
+
+/// Zero-alloc view of `[APPLICATION 14] AP-REQ`.
+pub struct ApReqView {
+    pub pvno: i32
+    pub msg_type: i32
+    pub ap_options: KerberosFlags
+    pub ticket: TicketView
+    pub authenticator: EncryptedDataView
+}
+
+/// Zero-alloc view of `[APPLICATION 15] AP-REP`.
+@derive(Copy)
+pub struct ApRepView {
+    pub pvno: i32
+    pub msg_type: i32
+    pub enc_part: EncryptedDataView
+}
+
+/// Zero-alloc view of `KRB-SAFE-BODY`.
+pub struct KrbSafeBodyView {
+    pub user_data: [u8]
+    pub timestamp: Option<KerberosTime>
+    pub usec: Option<u32>
+    pub seq_number: Option<u32>
+    pub s_address: HostAddressView
+    pub r_address: Option<HostAddressView>
+}
+
+/// Zero-alloc view of `[APPLICATION 20] KRB-SAFE`.
+pub struct KrbSafeView {
+    pub pvno: i32
+    pub msg_type: i32
+    pub safe_body: KrbSafeBodyView
+    pub cksum: ChecksumView
+}
+
+/// Zero-alloc view of `[APPLICATION 21] KRB-PRIV`.
+@derive(Copy)
+pub struct KrbPrivView {
+    pub pvno: i32
+    pub msg_type: i32
+    pub enc_part: EncryptedDataView
+}
+
+/// Zero-alloc view of `[APPLICATION 22] KRB-CRED`.
+@derive(Copy)
+pub struct KrbCredView {
+    pub pvno: i32
+    pub msg_type: i32
+    priv raw_tickets: [u8]
+    priv tickets_depth: u32
+    pub enc_part: EncryptedDataView
+}
+
+/// Zero-alloc iterator over `KRB-CRED.tickets` (`SEQUENCE OF Ticket`).
+@inline(always)
+pub fn KrbCredView.tickets(v: KrbCredView) -> TicketIter {
+    TicketIter {
+        data: v.raw_tickets,
+        cur: DerCursor.slice(0u64, v.raw_tickets.len(), v.tickets_depth),
+    }
+}
+
+/// Zero-alloc view of `[APPLICATION 30] KRB-ERROR`.
+pub struct KrbErrorView {
+    pub pvno: i32
+    pub msg_type: i32
+    pub ctime: Option<KerberosTime>
+    pub cusec: Option<u32>
+    pub stime: KerberosTime
+    pub susec: u32
+    pub error_code: i32
+    pub crealm: Option<[u8]>
+    pub cname: Option<PrincipalNameView>
+    pub realm: [u8]
+    pub sname: PrincipalNameView
+    pub e_text: Option<[u8]>
+    pub e_data: Option<[u8]>
+}
+
+/// Unified zero-allocation view over any RFC 4120 Kerberos v5 message.
+pub enum KrbMessageView {
+    AsReq { msg: KdcReqView }
+    AsRep { msg: KdcRepView }
+    TgsReq { msg: KdcReqView }
+    TgsRep { msg: KdcRepView }
+    ApReq { msg: ApReqView }
+    ApRep { msg: ApRepView }
+    KrbSafe { msg: KrbSafeView }
+    KrbPriv { msg: KrbPrivView }
+    KrbCred { msg: KrbCredView }
+    KrbError { msg: KrbErrorView }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc View Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_kdc_req_body_view(data: [u8], mut cur: DerCursor) -> KdcReqBodyView fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let body_depth: u32 = seq.depth
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let kdc_options: KerberosFlags = c0.read_kerberos_flags(data)?
+    c0.expect_eof()?
+
+    let cname: Option<PrincipalNameView> = match seq.read_optional_context(data, 1u8)? {
+        .Some(c1_in) => {
+            let c1: DerCursor = c1_in
+            let p: PrincipalNameView = parse_principal_name_view(data, mut c1)?
+            c1.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let (rs, re): (u64, u64) = c2.read_general_string_span(data)?
+    c2.expect_eof()?
+
+    let sname: Option<PrincipalNameView> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let p: PrincipalNameView = parse_principal_name_view(data, mut c3)?
+            c3.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let from: Option<KerberosTime> = match seq.read_optional_context(data, 4u8)? {
+        .Some(c4_in) => {
+            let c4: DerCursor = c4_in
+            let t: KerberosTime = c4.read_kerberos_time(data)?
+            c4.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let till: KerberosTime = c5.read_kerberos_time(data)?
+    c5.expect_eof()?
+
+    let rtime: Option<KerberosTime> = match seq.read_optional_context(data, 6u8)? {
+        .Some(c6_in) => {
+            let c6: DerCursor = c6_in
+            let t: KerberosTime = c6.read_kerberos_time(data)?
+            c6.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let c7: DerCursor = seq.read_context(data, 7u8)?
+    let nonce: u32 = c7.read_u32(data)?
+    c7.expect_eof()?
+
+    let c8: DerCursor = seq.read_context(data, 8u8)?
+    let etype_seq: DerCursor = c8.read_sequence(data)?
+    c8.expect_eof()?
+
+    let raw_addresses: Option<[u8]> = match seq.read_optional_context(data, 9u8)? {
+        .Some(c9_in) => {
+            let c9: DerCursor = c9_in
+            let addr_seq: DerCursor = c9.read_sequence(data)?
+            c9.expect_eof()?
+            .Some(data[addr_seq.pos..addr_seq.end])
+        },
+        .None => .None,
+    }
+
+    let enc_authorization_data: Option<EncryptedDataView> = match seq.read_optional_context(data, 10u8)? {
+        .Some(c10_in) => {
+            let c10: DerCursor = c10_in
+            let ed: EncryptedDataView = parse_encrypted_data_view(data, mut c10)?
+            c10.expect_eof()?
+            .Some(ed)
+        },
+        .None => .None,
+    }
+
+    let raw_additional_tickets: Option<[u8]> = match seq.read_optional_context(data, 11u8)? {
+        .Some(c11_in) => {
+            let c11: DerCursor = c11_in
+            let tkts_seq: DerCursor = c11.read_sequence(data)?
+            c11.expect_eof()?
+            .Some(data[tkts_seq.pos..tkts_seq.end])
+        },
+        .None => .None,
+    }
+
+    seq.expect_eof()?
+
+    KdcReqBodyView {
+        kdc_options,
+        cname,
+        realm: data[rs..re],
+        sname,
+        from,
+        till,
+        rtime,
+        nonce,
+        raw_etypes: data[etype_seq.pos..etype_seq.end],
+        raw_addresses,
+        enc_authorization_data,
+        raw_additional_tickets,
+        body_depth,
+    }
+}
+
+priv fn parse_kdc_req_view_inner(data: [u8], mut app: DerCursor, app_tag: u8, expected_msg_type: i32) -> KdcReqView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let pvno: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let msg_type: i32 = c2.read_i32(data)?
+    c2.expect_eof()?
+    if msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type }
+    }
+
+    let padata_depth: u32 = seq.depth + 2u32
+    let raw_padata: Option<[u8]> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let pa_seq: DerCursor = c3.read_sequence(data)?
+            c3.expect_eof()?
+            padata_depth = pa_seq.depth
+            .Some(data[pa_seq.pos..pa_seq.end])
+        },
+        .None => .None,
+    }
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let req_body: KdcReqBodyView = parse_kdc_req_body_view(data, mut c4)?
+    c4.expect_eof()?
+    seq.expect_eof()?
+
+    KdcReqView { pvno, msg_type, raw_padata, padata_depth, req_body }
+}
+
+priv fn parse_kdc_rep_view_inner(data: [u8], mut app: DerCursor, app_tag: u8, expected_msg_type: i32) -> KdcRepView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type }
+    }
+
+    let padata_depth: u32 = seq.depth + 2u32
+    let raw_padata: Option<[u8]> = match seq.read_optional_context(data, 2u8)? {
+        .Some(c2_in) => {
+            let c2: DerCursor = c2_in
+            let pa_seq: DerCursor = c2.read_sequence(data)?
+            c2.expect_eof()?
+            padata_depth = pa_seq.depth
+            .Some(data[pa_seq.pos..pa_seq.end])
+        },
+        .None => .None,
+    }
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let (crs, cre): (u64, u64) = c3.read_general_string_span(data)?
+    c3.expect_eof()?
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let cname: PrincipalNameView = parse_principal_name_view(data, mut c4)?
+    c4.expect_eof()?
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let ticket: TicketView = parse_ticket_view(data, mut c5)?
+    c5.expect_eof()?
+
+    let c6: DerCursor = seq.read_context(data, 6u8)?
+    let enc_part: EncryptedDataView = parse_encrypted_data_view(data, mut c6)?
+    c6.expect_eof()?
+    seq.expect_eof()?
+
+    KdcRepView { pvno, msg_type, raw_padata, padata_depth, crealm: data[crs..cre], cname, ticket, enc_part }
+}
+
+priv fn parse_ap_req_view_inner(data: [u8], mut app: DerCursor) -> ApReqView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_AP_REQ {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REQ, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let ap_options: KerberosFlags = c2.read_kerberos_flags(data)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let ticket: TicketView = parse_ticket_view(data, mut c3)?
+    c3.expect_eof()?
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let authenticator: EncryptedDataView = parse_encrypted_data_view(data, mut c4)?
+    c4.expect_eof()?
+    seq.expect_eof()?
+
+    ApReqView { pvno, msg_type, ap_options, ticket, authenticator }
+}
+
+priv fn parse_ap_rep_view_inner(data: [u8], mut app: DerCursor) -> ApRepView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_AP_REP {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REP, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let enc_part: EncryptedDataView = parse_encrypted_data_view(data, mut c2)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    ApRepView { pvno, msg_type, enc_part }
+}
+
+priv fn parse_krb_safe_view_inner(data: [u8], mut app: DerCursor) -> KrbSafeView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_SAFE {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_SAFE, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let bseq: DerCursor = c2.read_sequence(data)?
+    c2.expect_eof()?
+
+    let bc0: DerCursor = bseq.read_context(data, 0u8)?
+    let (us, ue): (u64, u64) = bc0.read_octet_string_span(data)?
+    bc0.expect_eof()?
+
+    let timestamp: Option<KerberosTime> = match bseq.read_optional_context(data, 1u8)? {
+        .Some(bc1_in) => {
+            let bc1: DerCursor = bc1_in
+            let t: KerberosTime = bc1.read_kerberos_time(data)?
+            bc1.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let usec: Option<u32> = match bseq.read_optional_context(data, 2u8)? {
+        .Some(bc2_in) => {
+            let bc2: DerCursor = bc2_in
+            let u: u32 = bc2.read_microseconds(data)?
+            bc2.expect_eof()?
+            .Some(u)
+        },
+        .None => .None,
+    }
+
+    let seq_number: Option<u32> = match bseq.read_optional_context(data, 3u8)? {
+        .Some(bc3_in) => {
+            let bc3: DerCursor = bc3_in
+            let n: u32 = bc3.read_u32(data)?
+            bc3.expect_eof()?
+            .Some(n)
+        },
+        .None => .None,
+    }
+
+    let bc4: DerCursor = bseq.read_context(data, 4u8)?
+    let s_address: HostAddressView = parse_host_address_view(data, mut bc4)?
+    bc4.expect_eof()?
+
+    let r_address: Option<HostAddressView> = match bseq.read_optional_context(data, 5u8)? {
+        .Some(bc5_in) => {
+            let bc5: DerCursor = bc5_in
+            let a: HostAddressView = parse_host_address_view(data, mut bc5)?
+            bc5.expect_eof()?
+            .Some(a)
+        },
+        .None => .None,
+    }
+    bseq.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let cksum: ChecksumView = parse_checksum_view(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbSafeView {
+        pvno,
+        msg_type,
+        safe_body: KrbSafeBodyView {
+            user_data: data[us..ue],
+            timestamp,
+            usec,
+            seq_number,
+            s_address,
+            r_address,
+        },
+        cksum,
+    }
+}
+
+priv fn parse_krb_priv_view_inner(data: [u8], mut app: DerCursor) -> KrbPrivView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_PRIV {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_PRIV, msg_type }
+    }
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedDataView = parse_encrypted_data_view(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbPrivView { pvno, msg_type, enc_part }
+}
+
+priv fn parse_krb_cred_view_inner(data: [u8], mut app: DerCursor) -> KrbCredView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_CRED {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_CRED, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let tkts_seq: DerCursor = c2.read_sequence(data)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedDataView = parse_encrypted_data_view(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbCredView {
+        pvno,
+        msg_type,
+        raw_tickets: data[tkts_seq.pos..tkts_seq.end],
+        tickets_depth: tkts_seq.depth,
+        enc_part,
+    }
+}
+
+priv fn parse_krb_error_view_inner(data: [u8], mut app: DerCursor) -> KrbErrorView fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_ERROR {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_ERROR, msg_type }
+    }
+
+    let ctime: Option<KerberosTime> = match seq.read_optional_context(data, 2u8)? {
+        .Some(c2_in) => {
+            let c2: DerCursor = c2_in
+            let t: KerberosTime = c2.read_kerberos_time(data)?
+            c2.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let cusec: Option<u32> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let u: u32 = c3.read_microseconds(data)?
+            c3.expect_eof()?
+            .Some(u)
+        },
+        .None => .None,
+    }
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let stime: KerberosTime = c4.read_kerberos_time(data)?
+    c4.expect_eof()?
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let susec: u32 = c5.read_microseconds(data)?
+    c5.expect_eof()?
+
+    let c6: DerCursor = seq.read_context(data, 6u8)?
+    let error_code: i32 = c6.read_i32(data)?
+    c6.expect_eof()?
+
+    let crealm: Option<[u8]> = match seq.read_optional_context(data, 7u8)? {
+        .Some(c7_in) => {
+            let c7: DerCursor = c7_in
+            let (s, e): (u64, u64) = c7.read_general_string_span(data)?
+            c7.expect_eof()?
+            .Some(data[s..e])
+        },
+        .None => .None,
+    }
+
+    let cname: Option<PrincipalNameView> = match seq.read_optional_context(data, 8u8)? {
+        .Some(c8_in) => {
+            let c8: DerCursor = c8_in
+            let p: PrincipalNameView = parse_principal_name_view(data, mut c8)?
+            c8.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let c9: DerCursor = seq.read_context(data, 9u8)?
+    let (rs, re): (u64, u64) = c9.read_general_string_span(data)?
+    c9.expect_eof()?
+
+    let c10: DerCursor = seq.read_context(data, 10u8)?
+    let sname: PrincipalNameView = parse_principal_name_view(data, mut c10)?
+    c10.expect_eof()?
+
+    let e_text: Option<[u8]> = match seq.read_optional_context(data, 11u8)? {
+        .Some(c11_in) => {
+            let c11: DerCursor = c11_in
+            let (s, e): (u64, u64) = c11.read_general_string_span(data)?
+            c11.expect_eof()?
+            .Some(data[s..e])
+        },
+        .None => .None,
+    }
+
+    let e_data: Option<[u8]> = match seq.read_optional_context(data, 12u8)? {
+        .Some(c12_in) => {
+            let c12: DerCursor = c12_in
+            let (s, e): (u64, u64) = c12.read_octet_string_span(data)?
+            c12.expect_eof()?
+            .Some(data[s..e])
+        },
+        .None => .None,
+    }
+
+    seq.expect_eof()?
+
+    KrbErrorView {
+        pvno,
+        msg_type,
+        ctime,
+        cusec,
+        stime,
+        susec,
+        error_code,
+        crealm,
+        cname,
+        realm: data[rs..re],
+        sname,
+        e_text,
+        e_data,
+    }
+}
+
+/// Zero-alloc top-level parser for any RFC 4120 Kerberos v5 wire message (`0 heap allocs`).
+pub fn KrbMessageView.parse(data: [u8]) -> KrbMessageView fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let (tag_num, app): (u8, DerCursor) = cur.read_any_application(data)?
+    cur.expect_eof()?
+    match tag_num {
+        10u8 => .AsReq { msg: parse_kdc_req_view_inner(data, mut app, APP_AS_REQ, MSG_TYPE_AS_REQ)? },
+        11u8 => .AsRep { msg: parse_kdc_rep_view_inner(data, mut app, APP_AS_REP, MSG_TYPE_AS_REP)? },
+        12u8 => .TgsReq { msg: parse_kdc_req_view_inner(data, mut app, APP_TGS_REQ, MSG_TYPE_TGS_REQ)? },
+        13u8 => .TgsRep { msg: parse_kdc_rep_view_inner(data, mut app, APP_TGS_REP, MSG_TYPE_TGS_REP)? },
+        14u8 => .ApReq { msg: parse_ap_req_view_inner(data, mut app)? },
+        15u8 => .ApRep { msg: parse_ap_rep_view_inner(data, mut app)? },
+        20u8 => .KrbSafe { msg: parse_krb_safe_view_inner(data, mut app)? },
+        21u8 => .KrbPriv { msg: parse_krb_priv_view_inner(data, mut app)? },
+        22u8 => .KrbCred { msg: parse_krb_cred_view_inner(data, mut app)? },
+        30u8 => .KrbError { msg: parse_krb_error_view_inner(data, mut app)? },
+        _ => fail .UnsupportedApplicationTag { tag: tag_num },
+    }
+}
+
+/// Zero-alloc deep validator that drains every deferred iterator inside a `KrbMessageView`.
+pub fn KrbMessageView.validate_all(v: KrbMessageView) fails { KrbWireError } {
+    match v {
+        .AsReq { msg } | .TgsReq { msg } => {
+            let pit: PaDataIter = msg.padata()
+            loop {
+                let .Some(_) = pit.next()? else { break }
+            }
+            if msg.req_body.cname is .Some(cn) {
+                let cit: PrincipalNameIter = cn.components()
+                loop {
+                    let .Some(_) = cit.next()? else { break }
+                }
+            }
+            if msg.req_body.sname is .Some(sn) {
+                let sit: PrincipalNameIter = sn.components()
+                loop {
+                    let .Some(_) = sit.next()? else { break }
+                }
+            }
+            let eit: EtypeIter = msg.req_body.etypes()
+            loop {
+                let .Some(_) = eit.next()? else { break }
+            }
+            let ait: HostAddressIter = msg.req_body.addresses()
+            loop {
+                let .Some(_) = ait.next()? else { break }
+            }
+            let tit: TicketIter = msg.req_body.additional_tickets()
+            loop {
+                let .Some(tv) = tit.next()? else { break }
+                let tsit: PrincipalNameIter = tv.sname.components()
+                loop {
+                    let .Some(_) = tsit.next()? else { break }
+                }
+            }
+        },
+        .AsRep { msg } | .TgsRep { msg } => {
+            let pit: PaDataIter = msg.padata()
+            loop {
+                let .Some(_) = pit.next()? else { break }
+            }
+            let cit: PrincipalNameIter = msg.cname.components()
+            loop {
+                let .Some(_) = cit.next()? else { break }
+            }
+            let sit: PrincipalNameIter = msg.ticket.sname.components()
+            loop {
+                let .Some(_) = sit.next()? else { break }
+            }
+        },
+        .ApReq { msg } => {
+            let sit: PrincipalNameIter = msg.ticket.sname.components()
+            loop {
+                let .Some(_) = sit.next()? else { break }
+            }
+        },
+        .ApRep { .. } | .KrbSafe { .. } | .KrbPriv { .. } => {},
+        .KrbCred { msg } => {
+            let tit: TicketIter = msg.tickets()
+            loop {
+                let .Some(tv) = tit.next()? else { break }
+                let sit: PrincipalNameIter = tv.sname.components()
+                loop {
+                    let .Some(_) = sit.next()? else { break }
+                }
+            }
+        },
+        .KrbError { msg } => {
+            if msg.cname is .Some(cn) {
+                let cit: PrincipalNameIter = cn.components()
+                loop {
+                    let .Some(_) = cit.next()? else { break }
+                }
+            }
+            let sit: PrincipalNameIter = msg.sname.components()
+            loop {
+                let .Some(_) = sit.next()? else { break }
+            }
+        },
+    }
+}

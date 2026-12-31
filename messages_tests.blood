@@ -1,0 +1,734 @@
+/// Comprehensive tests for all RFC 4120 Kerberos v5 messages (`AsReq`, `AsRep`, `TgsReq`,
+/// `TgsRep`, `ApReq`, `ApRep`, `KrbSafe`, `KrbPriv`, `KrbCred`, `KrbError`), standalone core
+/// types, error codes, negative validations, and byte-for-byte upstream `picky-krb 0.14.0`
+/// wire interoperability.
+namespace kerberos_wire
+
+priv fn vec_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn make_principal(nt: NameType, comps: [str]) -> PrincipalName {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < comps.len() {
+        out.push(comps[i].clone())
+        i += 1u64
+    }
+    PrincipalName { name_type: nt, name_string: out }
+}
+
+priv fn make_sample_ticket(realm: str, service: str, inst: str, kvno: Option<u32>) -> Ticket {
+    Ticket {
+        tkt_vno: KRB5_PVNO,
+        realm: Realm { value: realm.clone() },
+        sname: make_principal(.SrvInst, [service.clone(), inst.clone()]),
+        enc_part: EncryptedData {
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            kvno,
+            cipher: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Byte-for-Byte Upstream `picky-krb 0.14.0` Wire Vector Interoperability
+// ---------------------------------------------------------------------------
+
+test "upstream_picky_krb_as_req_exact_roundtrip" {
+    let raw: [u8; 184] = [
+        106u8, 129u8, 181u8, 48u8, 129u8, 178u8, 161u8, 3u8, 2u8, 1u8, 5u8, 162u8, 3u8, 2u8, 1u8, 10u8,
+        163u8, 26u8, 48u8, 24u8, 48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 150u8, 162u8, 2u8, 4u8, 0u8,
+        48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 149u8, 162u8, 2u8, 4u8, 0u8, 164u8, 129u8, 137u8, 48u8,
+        129u8, 134u8, 160u8, 7u8, 3u8, 5u8, 0u8, 0u8, 0u8, 0u8, 16u8, 161u8, 19u8, 48u8, 17u8, 160u8,
+        3u8, 2u8, 1u8, 1u8, 161u8, 10u8, 48u8, 8u8, 27u8, 6u8, 109u8, 121u8, 117u8, 115u8, 101u8, 114u8,
+        162u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 163u8,
+        32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 23u8, 48u8, 21u8, 27u8, 6u8, 107u8, 114u8,
+        98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8,
+        77u8, 165u8, 17u8, 24u8, 15u8, 50u8, 48u8, 50u8, 49u8, 49u8, 50u8, 50u8, 57u8, 49u8, 48u8, 51u8,
+        54u8, 48u8, 54u8, 90u8, 167u8, 6u8, 2u8, 4u8, 29u8, 32u8, 235u8, 11u8, 168u8, 26u8, 48u8, 24u8,
+        2u8, 1u8, 18u8, 2u8, 1u8, 17u8, 2u8, 1u8, 20u8, 2u8, 1u8, 19u8, 2u8, 1u8, 16u8, 2u8, 1u8, 23u8,
+        2u8, 1u8, 25u8, 2u8, 1u8, 26u8,
+    ]
+    let req: KdcReq = decode_as_req(raw)?
+    assert req.pvno == 5i32
+    assert req.msg_type == 10i32
+    assert req.padata.len() == 2u64
+    assert req.padata[0u64].padata_type == 150i32
+    assert req.padata[1u64].padata_type == 149i32
+    assert req.req_body.kdc_options.raw == 0x0000_0010u32
+    assert req.req_body.realm.value == "EXAMPLE.COM"
+    assert req.req_body.till == KerberosTime.new(2021u16, 12u8, 29u8, 10u8, 36u8, 6u8)?
+    assert req.req_body.nonce == 0x1D20_EB0Bu32
+    assert req.req_body.etype.len() == 8u64
+    assert req.req_body.etype[0u64] == ETYPE_AES256_CTS_HMAC_SHA1_96
+    assert req.req_body.etype[5u64] == ETYPE_RC4_HMAC
+
+    let reenc: Vec<u8> = encode_as_req(req)?
+    assert vec_eq(reenc.view_of(), raw)
+}
+
+test "upstream_picky_krb_as_rep_exact_roundtrip" {
+    // Exact `as_rep` test vector (708 bytes) from picky-krb 0.14.0 (`src/messages.rs`).
+    let raw: [u8; 708] = [
+        107u8, 130u8, 2u8, 192u8, 48u8, 130u8, 2u8, 188u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8,
+        1u8, 11u8, 162u8, 43u8, 48u8, 41u8, 48u8, 39u8, 161u8, 3u8, 2u8, 1u8, 19u8, 162u8, 32u8, 4u8,
+        30u8, 48u8, 28u8, 48u8, 26u8, 160u8, 3u8, 2u8, 1u8, 18u8, 161u8, 19u8, 27u8, 17u8, 69u8, 88u8,
+        65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 109u8, 121u8, 117u8, 115u8, 101u8, 114u8,
+        163u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 164u8,
+        19u8, 48u8, 17u8, 160u8, 3u8, 2u8, 1u8, 1u8, 161u8, 10u8, 48u8, 8u8, 27u8, 6u8, 109u8, 121u8,
+        117u8, 115u8, 101u8, 114u8, 165u8, 130u8, 1u8, 64u8, 97u8, 130u8, 1u8, 60u8, 48u8, 130u8, 1u8,
+        56u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8,
+        69u8, 46u8, 67u8, 79u8, 77u8, 162u8, 32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 23u8,
+        48u8, 21u8, 27u8, 6u8, 107u8, 114u8, 98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8,
+        77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 163u8, 129u8, 255u8, 48u8, 129u8, 252u8, 160u8,
+        3u8, 2u8, 1u8, 18u8, 161u8, 3u8, 2u8, 1u8, 1u8, 162u8, 129u8, 239u8, 4u8, 129u8, 236u8, 229u8,
+        108u8, 127u8, 175u8, 235u8, 22u8, 11u8, 195u8, 254u8, 62u8, 101u8, 153u8, 38u8, 64u8, 83u8, 27u8,
+        109u8, 35u8, 253u8, 196u8, 59u8, 21u8, 69u8, 124u8, 36u8, 145u8, 117u8, 98u8, 146u8, 80u8, 179u8,
+        3u8, 37u8, 191u8, 32u8, 69u8, 182u8, 19u8, 45u8, 245u8, 225u8, 205u8, 40u8, 33u8, 245u8, 64u8,
+        96u8, 250u8, 167u8, 233u8, 4u8, 72u8, 222u8, 172u8, 23u8, 0u8, 66u8, 223u8, 108u8, 229u8, 56u8,
+        177u8, 9u8, 85u8, 252u8, 15u8, 249u8, 242u8, 189u8, 240u8, 4u8, 45u8, 235u8, 72u8, 169u8, 207u8,
+        81u8, 60u8, 129u8, 61u8, 66u8, 191u8, 142u8, 254u8, 11u8, 231u8, 111u8, 219u8, 21u8, 155u8, 126u8,
+        70u8, 20u8, 99u8, 169u8, 235u8, 134u8, 171u8, 70u8, 71u8, 238u8, 136u8, 156u8, 165u8, 46u8, 170u8,
+        53u8, 25u8, 233u8, 107u8, 78u8, 36u8, 141u8, 183u8, 78u8, 123u8, 45u8, 239u8, 14u8, 239u8, 119u8,
+        178u8, 115u8, 146u8, 115u8, 93u8, 240u8, 130u8, 198u8, 225u8, 13u8, 175u8, 99u8, 71u8, 193u8, 252u8,
+        183u8, 41u8, 77u8, 109u8, 158u8, 237u8, 159u8, 185u8, 164u8, 103u8, 132u8, 248u8, 223u8, 55u8, 201u8,
+        44u8, 74u8, 25u8, 130u8, 188u8, 76u8, 255u8, 128u8, 199u8, 71u8, 137u8, 1u8, 154u8, 144u8, 17u8,
+        237u8, 167u8, 157u8, 123u8, 253u8, 150u8, 129u8, 189u8, 10u8, 121u8, 148u8, 70u8, 137u8, 249u8, 133u8,
+        43u8, 223u8, 160u8, 250u8, 202u8, 175u8, 15u8, 6u8, 199u8, 177u8, 181u8, 237u8, 224u8, 226u8, 26u8,
+        230u8, 123u8, 219u8, 223u8, 164u8, 249u8, 206u8, 41u8, 40u8, 32u8, 190u8, 14u8, 3u8, 196u8, 163u8,
+        41u8, 56u8, 118u8, 157u8, 114u8, 87u8, 233u8, 89u8, 178u8, 246u8, 74u8, 224u8, 43u8, 207u8, 53u8,
+        131u8, 32u8, 78u8, 111u8, 114u8, 246u8, 153u8, 100u8, 110u8, 7u8, 166u8, 130u8, 1u8, 25u8, 48u8,
+        130u8, 1u8, 21u8, 160u8, 3u8, 2u8, 1u8, 18u8, 162u8, 130u8, 1u8, 12u8, 4u8, 130u8, 1u8, 8u8, 14u8,
+        180u8, 181u8, 83u8, 180u8, 223u8, 85u8, 143u8, 123u8, 246u8, 189u8, 59u8, 97u8, 51u8, 73u8, 198u8,
+        5u8, 147u8, 87u8, 42u8, 240u8, 94u8, 250u8, 203u8, 240u8, 45u8, 46u8, 190u8, 32u8, 135u8, 13u8, 24u8,
+        123u8, 127u8, 223u8, 30u8, 53u8, 200u8, 226u8, 164u8, 80u8, 207u8, 227u8, 34u8, 63u8, 139u8, 3u8,
+        129u8, 240u8, 10u8, 193u8, 222u8, 123u8, 0u8, 64u8, 28u8, 232u8, 140u8, 63u8, 22u8, 143u8, 211u8,
+        114u8, 182u8, 138u8, 233u8, 103u8, 39u8, 233u8, 158u8, 119u8, 215u8, 73u8, 227u8, 197u8, 80u8, 98u8,
+        48u8, 60u8, 62u8, 71u8, 207u8, 233u8, 144u8, 160u8, 28u8, 203u8, 79u8, 242u8, 40u8, 197u8, 224u8,
+        246u8, 84u8, 9u8, 184u8, 188u8, 250u8, 231u8, 190u8, 97u8, 255u8, 41u8, 234u8, 238u8, 213u8, 203u8,
+        3u8, 192u8, 160u8, 220u8, 78u8, 78u8, 197u8, 45u8, 255u8, 176u8, 13u8, 190u8, 245u8, 35u8, 208u8,
+        12u8, 80u8, 93u8, 81u8, 65u8, 252u8, 199u8, 184u8, 202u8, 197u8, 95u8, 49u8, 179u8, 237u8, 64u8,
+        116u8, 52u8, 220u8, 109u8, 123u8, 202u8, 78u8, 63u8, 146u8, 121u8, 178u8, 168u8, 157u8, 84u8, 80u8,
+        246u8, 250u8, 75u8, 69u8, 93u8, 184u8, 48u8, 115u8, 32u8, 139u8, 4u8, 90u8, 164u8, 30u8, 208u8,
+        100u8, 37u8, 220u8, 168u8, 165u8, 2u8, 224u8, 124u8, 102u8, 164u8, 130u8, 34u8, 66u8, 134u8, 131u8,
+        16u8, 7u8, 206u8, 32u8, 138u8, 30u8, 217u8, 225u8, 125u8, 69u8, 82u8, 78u8, 127u8, 73u8, 216u8,
+        235u8, 130u8, 159u8, 41u8, 23u8, 28u8, 197u8, 19u8, 39u8, 207u8, 144u8, 160u8, 197u8, 11u8, 85u8,
+        39u8, 102u8, 167u8, 237u8, 83u8, 132u8, 78u8, 165u8, 215u8, 173u8, 61u8, 90u8, 113u8, 215u8, 201u8,
+        213u8, 158u8, 19u8, 190u8, 68u8, 135u8, 94u8, 136u8, 63u8, 105u8, 119u8, 225u8, 127u8, 193u8, 148u8,
+        33u8, 74u8, 41u8, 154u8, 68u8, 104u8, 52u8, 227u8, 188u8, 19u8, 62u8, 26u8, 55u8, 15u8, 20u8, 53u8,
+        221u8, 200u8, 137u8, 197u8, 2u8, 243u8,
+    ]
+    let rep: KdcRep = decode_as_rep(raw)?
+    assert rep.pvno == 5i32
+    assert rep.msg_type == 11i32
+    assert rep.padata.len() == 1u64
+    assert rep.padata[0u64].padata_type == PA_ETYPE_INFO2
+    assert rep.crealm.value == "EXAMPLE.COM"
+    assert rep.cname.format_slash() == "myuser"
+    assert rep.ticket.realm.value == "EXAMPLE.COM"
+    assert rep.ticket.sname.format_slash() == "krbtgt/EXAMPLE.COM"
+    assert rep.ticket.enc_part.kvno == .Some(1u32)
+    assert rep.ticket.enc_part.cipher.len() == 236u64
+    assert rep.enc_part.kvno == .None
+    assert rep.enc_part.cipher.len() == 264u64
+    assert vec_eq(encode_as_rep(rep)?.view_of(), raw)
+}
+
+test "upstream_picky_krb_tgs_req_and_nested_ap_req_exact_roundtrip" {
+    // Exact `tgs_req` vector (651 bytes) from picky-krb 0.14.0 (`src/messages.rs`),
+    // containing a real `[APPLICATION 14] AP-REQ` inside `PA-TGS-REQ`.
+    let raw: [u8; 651] = [
+        108u8, 130u8, 2u8, 135u8, 48u8, 130u8, 2u8, 131u8, 161u8, 3u8, 2u8, 1u8, 5u8, 162u8, 3u8, 2u8,
+        1u8, 12u8, 163u8, 130u8, 1u8, 250u8, 48u8, 130u8, 1u8, 246u8, 48u8, 130u8, 1u8, 242u8, 161u8, 3u8,
+        2u8, 1u8, 1u8, 162u8, 130u8, 1u8, 233u8, 4u8, 130u8, 1u8, 229u8, 110u8, 130u8, 1u8, 225u8, 48u8,
+        130u8, 1u8, 221u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8, 1u8, 14u8, 162u8, 7u8, 3u8, 5u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 163u8, 130u8, 1u8, 86u8, 97u8, 130u8, 1u8, 82u8, 48u8, 130u8, 1u8, 78u8,
+        160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8,
+        67u8, 79u8, 77u8, 162u8, 32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 1u8, 161u8, 23u8, 48u8, 21u8, 27u8,
+        6u8, 107u8, 114u8, 98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8,
+        46u8, 67u8, 79u8, 77u8, 163u8, 130u8, 1u8, 20u8, 48u8, 130u8, 1u8, 16u8, 160u8, 3u8, 2u8, 1u8, 18u8,
+        161u8, 3u8, 2u8, 1u8, 1u8, 162u8, 130u8, 1u8, 2u8, 4u8, 129u8, 255u8, 208u8, 37u8, 251u8, 184u8,
+        33u8, 173u8, 54u8, 72u8, 142u8, 105u8, 213u8, 119u8, 99u8, 50u8, 12u8, 51u8, 85u8, 130u8, 118u8,
+        156u8, 163u8, 115u8, 233u8, 59u8, 195u8, 44u8, 190u8, 17u8, 224u8, 214u8, 18u8, 196u8, 225u8, 140u8,
+        185u8, 117u8, 127u8, 179u8, 187u8, 178u8, 215u8, 23u8, 99u8, 158u8, 37u8, 55u8, 203u8, 145u8, 101u8,
+        117u8, 161u8, 119u8, 132u8, 192u8, 3u8, 62u8, 2u8, 193u8, 16u8, 20u8, 81u8, 57u8, 55u8, 92u8, 222u8,
+        222u8, 67u8, 178u8, 43u8, 208u8, 213u8, 126u8, 246u8, 84u8, 110u8, 105u8, 43u8, 225u8, 82u8, 89u8,
+        197u8, 129u8, 46u8, 145u8, 185u8, 12u8, 10u8, 53u8, 77u8, 142u8, 155u8, 59u8, 149u8, 88u8, 5u8,
+        189u8, 96u8, 20u8, 240u8, 67u8, 208u8, 118u8, 74u8, 242u8, 53u8, 160u8, 167u8, 14u8, 184u8, 170u8,
+        76u8, 1u8, 143u8, 174u8, 120u8, 137u8, 24u8, 182u8, 72u8, 34u8, 218u8, 56u8, 94u8, 215u8, 241u8,
+        221u8, 0u8, 105u8, 55u8, 217u8, 195u8, 230u8, 122u8, 222u8, 73u8, 232u8, 90u8, 115u8, 217u8, 19u8,
+        107u8, 33u8, 181u8, 111u8, 217u8, 150u8, 142u8, 86u8, 183u8, 108u8, 2u8, 197u8, 131u8, 57u8, 170u8,
+        221u8, 162u8, 206u8, 147u8, 93u8, 6u8, 226u8, 156u8, 179u8, 46u8, 177u8, 233u8, 184u8, 167u8, 104u8,
+        183u8, 137u8, 74u8, 99u8, 132u8, 174u8, 19u8, 146u8, 200u8, 59u8, 140u8, 241u8, 251u8, 108u8, 51u8,
+        3u8, 207u8, 76u8, 19u8, 220u8, 149u8, 29u8, 12u8, 62u8, 241u8, 184u8, 112u8, 188u8, 77u8, 216u8,
+        208u8, 73u8, 104u8, 223u8, 153u8, 139u8, 247u8, 6u8, 46u8, 244u8, 75u8, 106u8, 181u8, 233u8, 188u8,
+        184u8, 81u8, 247u8, 123u8, 231u8, 46u8, 139u8, 176u8, 204u8, 31u8, 18u8, 0u8, 222u8, 43u8, 113u8,
+        4u8, 64u8, 92u8, 63u8, 1u8, 72u8, 99u8, 108u8, 226u8, 222u8, 175u8, 87u8, 85u8, 60u8, 156u8, 73u8,
+        75u8, 79u8, 159u8, 250u8, 232u8, 10u8, 241u8, 214u8, 191u8, 164u8, 110u8, 48u8, 108u8, 160u8, 3u8,
+        2u8, 1u8, 18u8, 162u8, 101u8, 4u8, 99u8, 106u8, 94u8, 37u8, 142u8, 223u8, 93u8, 36u8, 146u8, 1u8,
+        124u8, 172u8, 242u8, 9u8, 76u8, 186u8, 171u8, 5u8, 77u8, 225u8, 43u8, 160u8, 252u8, 253u8, 38u8,
+        235u8, 37u8, 210u8, 141u8, 117u8, 149u8, 90u8, 1u8, 37u8, 130u8, 188u8, 5u8, 244u8, 120u8, 135u8,
+        207u8, 78u8, 51u8, 29u8, 145u8, 172u8, 119u8, 85u8, 62u8, 115u8, 181u8, 150u8, 53u8, 5u8, 85u8,
+        199u8, 195u8, 125u8, 106u8, 46u8, 244u8, 102u8, 110u8, 195u8, 8u8, 11u8, 158u8, 4u8, 44u8, 51u8,
+        208u8, 88u8, 2u8, 171u8, 238u8, 108u8, 125u8, 139u8, 32u8, 25u8, 5u8, 25u8, 183u8, 43u8, 184u8,
+        250u8, 77u8, 164u8, 24u8, 65u8, 247u8, 150u8, 138u8, 86u8, 57u8, 81u8, 74u8, 201u8, 60u8, 151u8,
+        164u8, 121u8, 48u8, 119u8, 160u8, 7u8, 3u8, 5u8, 0u8, 64u8, 129u8, 0u8, 16u8, 162u8, 13u8, 27u8,
+        11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 163u8, 34u8, 48u8, 32u8,
+        160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 25u8, 48u8, 23u8, 27u8, 8u8, 115u8, 111u8, 109u8, 101u8, 110u8,
+        97u8, 109u8, 101u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8,
+        165u8, 17u8, 24u8, 15u8, 50u8, 48u8, 52u8, 49u8, 49u8, 50u8, 48u8, 53u8, 49u8, 55u8, 52u8, 53u8,
+        50u8, 48u8, 90u8, 166u8, 17u8, 24u8, 15u8, 50u8, 48u8, 52u8, 49u8, 49u8, 50u8, 48u8, 53u8, 49u8,
+        55u8, 52u8, 53u8, 50u8, 48u8, 90u8, 167u8, 6u8, 2u8, 4u8, 74u8, 26u8, 112u8, 174u8, 168u8, 11u8,
+        48u8, 9u8, 2u8, 1u8, 18u8, 2u8, 1u8, 17u8, 2u8, 1u8, 23u8,
+    ]
+    let req: KdcReq = decode_tgs_req(raw)?
+    assert req.pvno == 5i32
+    assert req.msg_type == 12i32
+    assert req.padata.len() == 1u64
+    assert req.padata[0u64].padata_type == PA_TGS_REQ
+    assert req.req_body.kdc_options.raw == 0x4081_0010u32
+    assert req.req_body.nonce == 0x4A1A_70AEu32
+    assert req.req_body.etype.len() == 3u64
+
+    // Decode the embedded AP-REQ inside PA-TGS-REQ and round-trip it byte-for-byte too!
+    let inner_ap: ApReq = decode_ap_req(req.padata[0u64].padata_value.view_of())?
+    assert inner_ap.pvno == 5i32
+    assert inner_ap.msg_type == 14i32
+    assert inner_ap.ticket.realm.value == "EXAMPLE.COM"
+    assert inner_ap.ticket.enc_part.cipher.len() == 255u64
+    assert inner_ap.authenticator.cipher.len() == 99u64
+    assert vec_eq(encode_ap_req(inner_ap)?.view_of(), req.padata[0u64].padata_value.view_of())
+
+    assert vec_eq(encode_tgs_req(req)?.view_of(), raw)
+}
+
+test "upstream_picky_krb_krb_error_and_krb_cred_exact_roundtrip" {
+    let err_raw: [u8; 149] = [
+        126u8, 129u8, 146u8, 48u8, 129u8, 143u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8, 1u8, 30u8,
+        164u8, 17u8, 24u8, 15u8, 50u8, 48u8, 50u8, 49u8, 49u8, 50u8, 51u8, 49u8, 49u8, 49u8, 48u8, 54u8,
+        48u8, 49u8, 90u8, 165u8, 5u8, 2u8, 3u8, 10u8, 12u8, 135u8, 166u8, 3u8, 2u8, 1u8, 50u8, 167u8,
+        13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 168u8, 19u8,
+        48u8, 17u8, 160u8, 3u8, 2u8, 1u8, 1u8, 161u8, 10u8, 48u8, 8u8, 27u8, 6u8, 109u8, 121u8, 117u8,
+        115u8, 101u8, 114u8, 169u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8,
+        67u8, 79u8, 77u8, 170u8, 34u8, 48u8, 32u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 25u8, 48u8, 23u8,
+        27u8, 8u8, 115u8, 111u8, 109u8, 101u8, 110u8, 97u8, 109u8, 101u8, 27u8, 11u8, 69u8, 88u8, 65u8,
+        77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 171u8, 13u8, 27u8, 11u8, 80u8, 82u8, 79u8, 67u8,
+        69u8, 83u8, 83u8, 95u8, 84u8, 71u8, 83u8,
+    ]
+    let kerr: KrbError = decode_krb_error(err_raw)?
+    assert kerr.error_code == KRB_AP_ERR_INAPP_CKSUM
+    assert kerr.stime == KerberosTime.new(2021u16, 12u8, 31u8, 11u8, 6u8, 1u8)?
+    assert kerr.susec == 0x0A0C87u32
+    assert kerr.realm.value == "EXAMPLE.COM"
+    assert kerr.e_text == .Some("PROCESS_TGS")
+    assert vec_eq(encode_krb_error(kerr)?.view_of(), err_raw)
+
+    // Second KRB-ERROR vector: `krb_client_not_found_error` (154 bytes)
+    let err2_raw: [u8; 154] = [
+        126u8, 129u8, 151u8, 48u8, 129u8, 148u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8, 1u8, 30u8,
+        164u8, 17u8, 24u8, 15u8, 50u8, 48u8, 50u8, 49u8, 49u8, 50u8, 50u8, 56u8, 49u8, 51u8, 52u8, 48u8,
+        49u8, 49u8, 90u8, 165u8, 5u8, 2u8, 3u8, 12u8, 139u8, 242u8, 166u8, 3u8, 2u8, 1u8, 6u8, 167u8,
+        13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 168u8, 21u8,
+        48u8, 19u8, 160u8, 3u8, 2u8, 1u8, 1u8, 161u8, 12u8, 48u8, 10u8, 27u8, 8u8, 98u8, 97u8, 100u8,
+        95u8, 117u8, 115u8, 101u8, 114u8, 169u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8,
+        69u8, 46u8, 67u8, 79u8, 77u8, 170u8, 32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 23u8,
+        48u8, 21u8, 27u8, 6u8, 107u8, 114u8, 98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8,
+        77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 171u8, 18u8, 27u8, 16u8, 67u8, 76u8, 73u8, 69u8,
+        78u8, 84u8, 95u8, 78u8, 79u8, 84u8, 95u8, 70u8, 79u8, 85u8, 78u8, 68u8,
+    ]
+    let kerr2: KrbError = decode_krb_error(err2_raw)?
+    assert kerr2.error_code == KDC_ERR_C_PRINCIPAL_UNKNOWN
+    assert kerr2.e_text == .Some("CLIENT_NOT_FOUND")
+    assert vec_eq(encode_krb_error(kerr2)?.view_of(), err2_raw)
+
+    // `krb_cred_encoding` (78 bytes)
+    let cred_raw: [u8; 78] = [
+        0x76u8, 0x4Cu8, 0x30u8, 0x4Au8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x05u8, 0xA1u8, 0x03u8, 0x02u8,
+        0x01u8, 0x16u8, 0xA2u8, 0x2Fu8, 0x30u8, 0x2Du8, 0x61u8, 0x2Bu8, 0x30u8, 0x29u8, 0xA0u8, 0x03u8,
+        0x02u8, 0x01u8, 0x05u8, 0xA1u8, 0x03u8, 0x1Bu8, 0x01u8, 0x52u8, 0xA2u8, 0x0Eu8, 0x30u8, 0x0Cu8,
+        0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x01u8, 0xA1u8, 0x05u8, 0x30u8, 0x03u8, 0x1Bu8, 0x01u8, 0x73u8,
+        0xA3u8, 0x0Du8, 0x30u8, 0x0Bu8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x12u8, 0xA2u8, 0x04u8, 0x04u8,
+        0x02u8, 0xAAu8, 0xBBu8, 0xA3u8, 0x0Du8, 0x30u8, 0x0Bu8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x12u8,
+        0xA2u8, 0x04u8, 0x04u8, 0x02u8, 0xAAu8, 0xBBu8,
+    ]
+    let cred: KrbCred = decode_krb_cred(cred_raw)?
+    assert cred.pvno == 5i32
+    assert cred.msg_type == 22i32
+    assert cred.tickets.len() == 1u64
+    assert cred.tickets[0u64].realm.value == "R"
+    assert cred.tickets[0u64].sname.format_slash() == "s"
+    assert cred.enc_part.etype == 18i32
+    assert vec_eq(encode_krb_cred(cred)?.view_of(), cred_raw)
+}
+
+test "upstream_picky_krb_ap_rep_and_krb_priv_exact_roundtrip" {
+    let ap_rep_raw: [u8; 83] = [
+        111u8, 81u8, 48u8, 79u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8, 1u8, 15u8, 162u8, 67u8,
+        48u8, 65u8, 160u8, 3u8, 2u8, 1u8, 18u8, 162u8, 58u8, 4u8, 56u8, 218u8, 123u8, 236u8, 220u8,
+        101u8, 47u8, 45u8, 70u8, 106u8, 25u8, 67u8, 106u8, 10u8, 200u8, 237u8, 233u8, 168u8, 230u8,
+        209u8, 134u8, 210u8, 70u8, 15u8, 179u8, 21u8, 129u8, 41u8, 72u8, 205u8, 206u8, 37u8, 58u8,
+        143u8, 60u8, 37u8, 48u8, 137u8, 187u8, 89u8, 131u8, 16u8, 52u8, 68u8, 37u8, 60u8, 28u8, 215u8,
+        252u8, 225u8, 97u8, 29u8, 147u8, 62u8, 127u8, 19u8, 216u8,
+    ]
+    let ap_rep: ApRep = decode_ap_rep(ap_rep_raw)?
+    assert ap_rep.pvno == 5i32
+    assert ap_rep.msg_type == 15i32
+    assert ap_rep.enc_part.etype == ETYPE_AES256_CTS_HMAC_SHA1_96
+    assert ap_rep.enc_part.kvno == .None
+    assert ap_rep.enc_part.cipher.len() == 56u64
+    assert vec_eq(encode_ap_rep(ap_rep)?.view_of(), ap_rep_raw)
+
+    let krb_priv_raw: [u8; 82] = [
+        117u8, 80u8, 48u8, 78u8, 160u8, 3u8, 2u8, 1u8, 5u8, 161u8, 3u8, 2u8, 1u8, 21u8, 163u8, 66u8,
+        48u8, 64u8, 160u8, 3u8, 2u8, 1u8, 18u8, 162u8, 57u8, 4u8, 55u8, 244u8, 180u8, 210u8, 36u8,
+        82u8, 20u8, 173u8, 202u8, 122u8, 213u8, 65u8, 87u8, 59u8, 79u8, 72u8, 138u8, 41u8, 183u8, 39u8,
+        148u8, 25u8, 196u8, 189u8, 182u8, 26u8, 48u8, 252u8, 101u8, 54u8, 24u8, 238u8, 24u8, 228u8,
+        212u8, 69u8, 37u8, 151u8, 225u8, 49u8, 193u8, 172u8, 32u8, 236u8, 245u8, 125u8, 139u8, 33u8,
+        149u8, 71u8, 31u8, 65u8, 220u8, 230u8, 121u8, 86u8,
+    ]
+    let kpriv: KrbPriv = decode_krb_priv(krb_priv_raw)?
+    assert kpriv.pvno == 5i32
+    assert kpriv.msg_type == 21i32
+    assert kpriv.enc_part.cipher.len() == 55u64
+    assert vec_eq(encode_krb_priv(kpriv)?.view_of(), krb_priv_raw)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full Round-Trip for ALL 10 RFC 4120 APPLICATION Messages
+// ---------------------------------------------------------------------------
+
+test "roundtrip_as_req_full_optional_fields" {
+    let t_from: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 9u8, 0u8, 0u8)?
+    let t_till: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 19u8, 0u8, 0u8)?
+    let t_rtime: KerberosTime = KerberosTime.new(2027u16, 1u8, 7u8, 9u8, 0u8, 0u8)?
+
+    let addrs: Vec<HostAddress> = [
+        HostAddress { addr_type: ADDR_IPV4, address: [10u8, 20u8, 30u8, 40u8] },
+        HostAddress { addr_type: ADDR_NETBIOS, address: [0x57u8, 0x53u8, 0x30u8, 0x31u8] },
+        HostAddress {
+            addr_type: ADDR_IPV6,
+            address: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        },
+    ]
+
+    let as_req: KdcReq = KdcReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AS_REQ,
+        padata: [
+            PaData { padata_type: PA_ENC_TIMESTAMP, padata_value: [0x30u8, 0x05u8, 0x01u8, 0x02u8, 0x03u8] },
+            PaData { padata_type: PA_PAC_REQUEST, padata_value: [0x30u8, 0x05u8, 0xA0u8, 0x03u8, 0x01u8, 0x01u8, 0xFFu8] },
+        ],
+        req_body: KdcReqBody {
+            kdc_options: KerberosFlags.new(KDC_OPT_FORWARDABLE | KDC_OPT_RENEWABLE | KDC_OPT_CANONICALIZE),
+            cname: .Some(make_principal(.Principal, ["alice"])),
+            realm: Realm.new("CORP.EXAMPLE.COM")?,
+            sname: .Some(make_principal(.SrvInst, ["krbtgt", "CORP.EXAMPLE.COM"])),
+            from: .Some(t_from),
+            till: t_till,
+            rtime: .Some(t_rtime),
+            nonce: 0xDEAD_BEEFu32,
+            etype: [
+                ETYPE_AES256_CTS_HMAC_SHA1_96,
+                ETYPE_AES128_CTS_HMAC_SHA1_96,
+                ETYPE_AES256_CTS_HMAC_SHA384_192,
+                ETYPE_RC4_HMAC,
+            ],
+            addresses: addrs,
+            enc_authorization_data: .Some(EncryptedData {
+                etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+                kvno: .Some(3u32),
+                cipher: [0x11u8, 0x22u8, 0x33u8, 0x44u8],
+            }),
+            additional_tickets: [make_sample_ticket("CORP.EXAMPLE.COM", "http", "web01.corp.example.com", .Some(5u32))],
+        },
+    }
+
+    let wire: Vec<u8> = encode_message(.AsReq { msg: as_req })?
+    let decoded: KrbMessage = decode_message(wire.view_of())?
+    match decoded {
+        .AsReq { msg } => {
+            assert msg.padata.len() == 2u64
+            assert msg.req_body.nonce == 0xDEAD_BEEFu32
+            assert msg.req_body.addresses.len() == 3u64
+            assert msg.req_body.addresses[2u64].addr_type == ADDR_IPV6
+            assert msg.req_body.additional_tickets.len() == 1u64
+            assert msg.req_body.additional_tickets[0u64].enc_part.kvno == .Some(5u32)
+            assert vec_eq(encode_as_req(msg)?.view_of(), wire.view_of())
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_tgs_req_minimal_and_additional_tickets" {
+    let t_till: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 19u8, 0u8, 0u8)?
+    let tgs_req: KdcReq = KdcReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_TGS_REQ,
+        padata: [PaData { padata_type: PA_TGS_REQ, padata_value: [0x6Eu8, 0x02u8, 0x30u8, 0x00u8] }],
+        req_body: KdcReqBody {
+            kdc_options: KerberosFlags.new(KDC_OPT_FORWARDABLE | KDC_OPT_RENEWABLE_OK | KDC_OPT_ENC_TKT_IN_SKEY),
+            cname: .None,
+            realm: Realm.new("CORP.EXAMPLE.COM")?,
+            sname: .Some(make_principal(.SrvHst, ["ldap", "dc01.corp.example.com"])),
+            from: .None,
+            till: t_till,
+            rtime: .None,
+            nonce: 42u32,
+            etype: [ETYPE_AES256_CTS_HMAC_SHA1_96],
+            addresses: [],
+            enc_authorization_data: .None,
+            additional_tickets: [make_sample_ticket("CORP.EXAMPLE.COM", "krbtgt", "CORP.EXAMPLE.COM", .Some(1u32))],
+        },
+    }
+    let tgs_wire: Vec<u8> = encode_tgs_req(tgs_req)?
+    let dec_tgs: KrbMessage = decode_message(tgs_wire.view_of())?
+    match dec_tgs {
+        .TgsReq { msg } => {
+            assert msg.msg_type == MSG_TYPE_TGS_REQ
+            assert msg.req_body.cname == .None
+            assert msg.req_body.additional_tickets.len() == 1u64
+            assert vec_eq(encode_tgs_req(msg)?.view_of(), tgs_wire.view_of())
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_as_rep_and_tgs_rep" {
+    let rep: KdcRep = KdcRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AS_REP,
+        padata: [PaData { padata_type: PA_ETYPE_INFO2, padata_value: [0x30u8, 0x00u8] }],
+        crealm: Realm.new("AMER.CORP")?,
+        cname: make_principal(.Enterprise, ["alice@amer.corp"]),
+        ticket: make_sample_ticket("AMER.CORP", "krbtgt", "AMER.CORP", .Some(2u32)),
+        enc_part: EncryptedData {
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            kvno: .Some(7u32),
+            cipher: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8],
+        },
+    }
+    let wire: Vec<u8> = encode_as_rep(rep)?
+    let dec: KdcRep = decode_as_rep(wire.view_of())?
+    assert dec.crealm.value == "AMER.CORP"
+    assert dec.cname.name_type == .Enterprise
+    assert dec.ticket.enc_part.kvno == .Some(2u32)
+    assert dec.enc_part.kvno == .Some(7u32)
+    assert vec_eq(encode_as_rep(dec)?.view_of(), wire.view_of())
+
+    let tgs_rep: KdcRep = KdcRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_TGS_REP,
+        padata: [],
+        crealm: Realm.new("AMER.CORP")?,
+        cname: make_principal(.Principal, ["svc-app"]),
+        ticket: make_sample_ticket("AMER.CORP", "cifs", "files01.amer.corp", .None),
+        enc_part: EncryptedData {
+            etype: ETYPE_AES128_CTS_HMAC_SHA1_96,
+            kvno: .None,
+            cipher: [0x01u8, 0x02u8],
+        },
+    }
+    let twire: Vec<u8> = encode_tgs_rep(tgs_rep)?
+    let tdec: KrbMessage = decode_message(twire.view_of())?
+    match tdec {
+        .TgsRep { msg } => {
+            assert msg.padata.is_empty()
+            assert msg.ticket.enc_part.kvno == .None
+            assert vec_eq(encode_tgs_rep(msg)?.view_of(), twire.view_of())
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_ap_req_and_ap_rep" {
+    let ap_req: ApReq = ApReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AP_REQ,
+        ap_options: KerberosFlags.new(AP_OPT_MUTUAL_REQUIRED | AP_OPT_USE_SESSION_KEY),
+        ticket: make_sample_ticket("CORP.LOCAL", "HTTP", "api.corp.local", .Some(4u32)),
+        authenticator: EncryptedData {
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            kvno: .None,
+            cipher: [0x10u8, 0x20u8, 0x30u8],
+        },
+    }
+    let ap_req_wire: Vec<u8> = encode_ap_req(ap_req)?
+    let ap_req_dec: ApReq = decode_ap_req(ap_req_wire.view_of())?
+    assert ap_req_dec.ap_options.has(AP_OPT_MUTUAL_REQUIRED)
+    assert ap_req_dec.ap_options.has(AP_OPT_USE_SESSION_KEY)
+    assert vec_eq(encode_ap_req(ap_req_dec)?.view_of(), ap_req_wire.view_of())
+
+    let ap_rep: ApRep = ApRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AP_REP,
+        enc_part: EncryptedData {
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            kvno: .Some(1u32),
+            cipher: [0x99u8, 0x88u8, 0x77u8],
+        },
+    }
+    let ap_rep_wire: Vec<u8> = encode_ap_rep(ap_rep)?
+    let ap_rep_dec: ApRep = decode_ap_rep(ap_rep_wire.view_of())?
+    assert ap_rep_dec.enc_part.kvno == .Some(1u32)
+    assert vec_eq(encode_ap_rep(ap_rep_dec)?.view_of(), ap_rep_wire.view_of())
+}
+
+test "roundtrip_krb_safe_full_and_minimal" {
+    let ts: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 10u8, 15u8, 30u8)?
+    let safe_full: KrbSafe = KrbSafe {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_SAFE,
+        safe_body: KrbSafeBody {
+            user_data: [0x48u8, 0x45u8, 0x4Cu8, 0x4Cu8, 0x4Fu8],
+            timestamp: .Some(ts),
+            usec: .Some(123_456u32),
+            seq_number: .Some(9001u32),
+            s_address: HostAddress { addr_type: ADDR_IPV4, address: [192u8, 0u8, 2u8, 1u8] },
+            r_address: .Some(HostAddress { addr_type: ADDR_IPV4, address: [192u8, 0u8, 2u8, 2u8] }),
+        },
+        cksum: Checksum {
+            cksumtype: CKSUM_HMAC_SHA1_96_AES256,
+            checksum: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8],
+        },
+    }
+    let full_wire: Vec<u8> = encode_krb_safe(safe_full)?
+    let full_dec: KrbSafe = decode_krb_safe(full_wire.view_of())?
+    assert full_dec.safe_body.usec == .Some(123_456u32)
+    assert full_dec.safe_body.seq_number == .Some(9001u32)
+    assert full_dec.safe_body.r_address.is_some()
+    assert vec_eq(encode_krb_safe(full_dec)?.view_of(), full_wire.view_of())
+
+    let safe_min: KrbSafe = KrbSafe {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_SAFE,
+        safe_body: KrbSafeBody {
+            user_data: [],
+            timestamp: .None,
+            usec: .None,
+            seq_number: .None,
+            s_address: HostAddress { addr_type: ADDR_IPV4, address: [127u8, 0u8, 0u8, 1u8] },
+            r_address: .None,
+        },
+        cksum: Checksum { cksumtype: CKSUM_CRC32, checksum: [0x11u8, 0x22u8, 0x33u8, 0x44u8] },
+    }
+    let min_wire: Vec<u8> = encode_krb_safe(safe_min)?
+    let min_dec: KrbSafe = decode_krb_safe(min_wire.view_of())?
+    assert min_dec.safe_body.timestamp == .None
+    assert min_dec.safe_body.r_address == .None
+    assert vec_eq(encode_krb_safe(min_dec)?.view_of(), min_wire.view_of())
+}
+
+test "roundtrip_krb_priv_and_krb_cred" {
+    let priv_msg: KrbPriv = KrbPriv {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_PRIV,
+        enc_part: EncryptedData {
+            etype: ETYPE_AES128_CTS_HMAC_SHA1_96,
+            kvno: .None,
+            cipher: [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8],
+        },
+    }
+    let priv_wire: Vec<u8> = encode_krb_priv(priv_msg)?
+    let priv_dec: KrbPriv = decode_krb_priv(priv_wire.view_of())?
+    assert vec_eq(encode_krb_priv(priv_dec)?.view_of(), priv_wire.view_of())
+
+    let cred: KrbCred = KrbCred {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_CRED,
+        tickets: [
+            make_sample_ticket("CORP.LOCAL", "krbtgt", "CORP.LOCAL", .Some(1u32)),
+            make_sample_ticket("CORP.LOCAL", "host", "app01.corp.local", .Some(2u32)),
+        ],
+        enc_part: EncryptedData {
+            etype: ETYPE_NULL,
+            kvno: .None,
+            cipher: [0x7Du8, 0x00u8],
+        },
+    }
+    let cred_wire: Vec<u8> = encode_krb_cred(cred)?
+    let cred_dec: KrbCred = decode_krb_cred(cred_wire.view_of())?
+    assert cred_dec.tickets.len() == 2u64
+    assert vec_eq(encode_krb_cred(cred_dec)?.view_of(), cred_wire.view_of())
+}
+
+test "roundtrip_krb_error_with_ctime_cusec_and_edata" {
+    let ts: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 10u8, 15u8, 30u8)?
+    let err: KrbError = KrbError {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_ERROR,
+        ctime: .Some(ts),
+        cusec: .Some(999_999u32),
+        stime: ts,
+        susec: 42_000u32,
+        error_code: KDC_ERR_PREAUTH_REQUIRED,
+        crealm: .Some(Realm.new("CORP.LOCAL")?),
+        cname: .Some(make_principal(.Principal, ["bob"])),
+        realm: Realm.new("CORP.LOCAL")?,
+        sname: make_principal(.SrvInst, ["krbtgt", "CORP.LOCAL"]),
+        e_text: .Some("NEEDED_PREAUTH"),
+        e_data: .Some([0x30u8, 0x0Cu8, 0x30u8, 0x0Au8, 0xA1u8, 0x03u8, 0x02u8, 0x01u8, 0x13u8, 0xA2u8, 0x03u8, 0x04u8, 0x01u8, 0x00u8]),
+    }
+    let err_wire: Vec<u8> = encode_krb_error(err)?
+    let err_dec: KrbError = decode_krb_error(err_wire.view_of())?
+    assert err_dec.ctime == .Some(ts)
+    assert err_dec.cusec == .Some(999_999u32)
+    assert err_dec.error_code == KDC_ERR_PREAUTH_REQUIRED
+    assert err_dec.e_text == .Some("NEEDED_PREAUTH")
+    assert vec_eq(encode_krb_error(err_dec)?.view_of(), err_wire.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Standalone Core Structures, NameTypes, and All Error Codes
+// ---------------------------------------------------------------------------
+
+test "core_structures_ticket_key_checksum_authdata_nametypes" {
+    let tkt: Ticket = make_sample_ticket("TEST.REALM", "host", "srv.test.realm", .Some(9u32))
+    let tkt_wire: Vec<u8> = encode_ticket(tkt)?
+    let tkt_dec: Ticket = decode_ticket(tkt_wire.view_of())?
+    assert tkt_dec.tkt_vno == 5i32
+    assert tkt_dec.realm.value == "TEST.REALM"
+    assert tkt_dec.sname.format_slash() == "host/srv.test.realm"
+    assert vec_eq(encode_ticket(tkt_dec)?.view_of(), tkt_wire.view_of())
+
+    let key: EncryptionKey = EncryptionKey {
+        keytype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+        keyvalue: Vec.filled<u8>(32u64, 0x5Au8),
+    }
+    let w: DerWriter = DerWriter.new()
+    write_encryption_key(mut w, key)
+    let kcur: DerCursor = DerCursor.new(w.len())
+    let key_dec: EncryptionKey = decode_encryption_key_cur(w.as_bytes(), mut kcur)?
+    kcur.expect_eof()?
+    assert key_dec.keytype == ETYPE_AES256_CTS_HMAC_SHA1_96
+    assert key_dec.keyvalue.len() == 32u64
+
+    let ad_list: Vec<AuthorizationDataElement> = [
+        AuthorizationDataElement { ad_type: AD_IF_RELEVANT, ad_data: [0x01u8, 0x02u8] },
+        AuthorizationDataElement { ad_type: AD_WIN2K_PAC, ad_data: [0xAAu8, 0xBBu8, 0xCCu8] },
+    ]
+    let wad: DerWriter = DerWriter.new()
+    write_authorization_data(mut wad, ad_list.view_of())
+    let ad_dec: Vec<AuthorizationDataElement> = decode_authorization_data(wad.as_bytes())?
+    assert ad_dec.len() == 2u64
+    assert ad_dec[0u64].ad_type == AD_IF_RELEVANT
+    assert ad_dec[1u64].ad_type == AD_WIN2K_PAC
+
+    let nts: [i32; 10] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 10i32, 99i32]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let nt: NameType = NameType.from_i32(nts[i])
+        assert nt.to_i32() == nts[i]
+        i += 1u64
+    }
+}
+
+test "all_rfc4120_error_codes_and_names" {
+    assert krb_error_code_name(KDC_ERR_NONE) == "KDC_ERR_NONE"
+    assert krb_error_code_name(KDC_ERR_C_PRINCIPAL_UNKNOWN) == "KDC_ERR_C_PRINCIPAL_UNKNOWN"
+    assert krb_error_code_name(KDC_ERR_S_PRINCIPAL_UNKNOWN) == "KDC_ERR_S_PRINCIPAL_UNKNOWN"
+    assert krb_error_code_name(KDC_ERR_ETYPE_NOSUPP) == "KDC_ERR_ETYPE_NOSUPP"
+    assert krb_error_code_name(KDC_ERR_PREAUTH_REQUIRED) == "KDC_ERR_PREAUTH_REQUIRED"
+    assert krb_error_code_name(KRB_AP_ERR_BAD_INTEGRITY) == "KRB_AP_ERR_BAD_INTEGRITY"
+    assert krb_error_code_name(KRB_AP_ERR_TKT_EXPIRED) == "KRB_AP_ERR_TKT_EXPIRED"
+    assert krb_error_code_name(KRB_AP_ERR_SKEW) == "KRB_AP_ERR_SKEW"
+    assert krb_error_code_name(KRB_AP_ERR_INAPP_CKSUM) == "KRB_AP_ERR_INAPP_CKSUM"
+    assert krb_error_code_name(KRB_ERR_RESPONSE_TOO_BIG) == "KRB_ERR_RESPONSE_TOO_BIG"
+    assert krb_error_code_name(KRB_ERR_GENERIC) == "KRB_ERR_GENERIC"
+    assert krb_error_code_name(KDC_ERR_WRONG_REALM) == "KDC_ERR_WRONG_REALM"
+    assert krb_error_code_name(KDC_ERR_KDC_NAME_MISMATCH) == "KDC_ERR_KDC_NAME_MISMATCH"
+    assert krb_error_code_name(KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED) == "KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED"
+    assert krb_error_code_name(KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE) == "KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE"
+    assert krb_error_code_name(999i32) == "KRB_ERR_UNKNOWN"
+
+    let named: u32 = 0u32
+    let code: i32 = 0i32
+    while code <= 90i32 {
+        if krb_error_code_name(code) != "KRB_ERR_UNKNOWN" {
+            named += 1u32
+        }
+        code += 1i32
+    }
+    assert named == 75u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. Negative Protocol & Structural Validation Tests
+// ---------------------------------------------------------------------------
+
+test "rejects_bad_pvno_msg_type_mismatch_missing_fields_and_bad_usec" {
+    let w1: DerWriter = DerWriter.new()
+    let m1a: u64 = w1.begin_application(APP_AP_REP)
+    let m1s: u64 = w1.begin_sequence()
+    w1.write_context_i32(0u8, 4i32)
+    w1.write_context_i32(1u8, MSG_TYPE_AP_REP)
+    let m1e: u64 = w1.begin_context(2u8)
+    write_encrypted_data(mut w1, EncryptedData { etype: 18i32, kvno: .None, cipher: [1u8] })
+    w1.end_tag(m1e)
+    w1.end_tag(m1s)
+    w1.end_tag(m1a)
+    assert (try decode_ap_rep(w1.as_bytes())).is_err()
+    assert (try KrbMessageView.parse(w1.as_bytes())).is_err()
+
+    let w2: DerWriter = DerWriter.new()
+    let m2a: u64 = w2.begin_application(APP_AP_REP)
+    let m2s: u64 = w2.begin_sequence()
+    w2.write_context_i32(0u8, 5i32)
+    w2.write_context_i32(1u8, MSG_TYPE_AP_REQ)
+    let m2e: u64 = w2.begin_context(2u8)
+    write_encrypted_data(mut w2, EncryptedData { etype: 18i32, kvno: .None, cipher: [1u8] })
+    w2.end_tag(m2e)
+    w2.end_tag(m2s)
+    w2.end_tag(m2a)
+    assert (try decode_message(w2.as_bytes())).is_err()
+    assert (try KrbMessageView.parse(w2.as_bytes())).is_err()
+
+    let w3: DerWriter = DerWriter.new()
+    let m3: u64 = w3.begin_application(19u8)
+    w3.end_tag(m3)
+    assert (try decode_message(w3.as_bytes())).is_err()
+    assert (try KrbMessageView.parse(w3.as_bytes())).is_err()
+
+    let seq_top: [u8; 2] = [0x30u8, 0x00u8]
+    assert (try decode_message(seq_top)).is_err()
+    assert (try KrbMessageView.parse(seq_top)).is_err()
+
+    let ts: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 0u8, 0u8, 0u8)?
+    let w4: DerWriter = DerWriter.new()
+    let m4a: u64 = w4.begin_application(APP_KRB_ERROR)
+    let m4s: u64 = w4.begin_sequence()
+    w4.write_context_i32(0u8, 5i32)
+    w4.write_context_i32(1u8, 30i32)
+    w4.write_context_kerberos_time(4u8, ts)?
+    w4.write_context_u32(5u8, 1_000_000u32)
+    w4.write_context_i32(6u8, 6i32)
+    w4.write_context_general_string(9u8, "R")?
+    let m4n: u64 = w4.begin_context(10u8)
+    write_principal_name(mut w4, make_principal(.Principal, ["s"]))?
+    w4.end_tag(m4n)
+    w4.end_tag(m4s)
+    w4.end_tag(m4a)
+    assert (try decode_krb_error(w4.as_bytes())).is_err()
+    assert (try KrbMessageView.parse(w4.as_bytes())).is_err()
+
+    let w5: DerWriter = DerWriter.new()
+    let m5a: u64 = w5.begin_application(APP_AP_REP)
+    let m5s: u64 = w5.begin_sequence()
+    w5.write_context_i32(0u8, 5i32)
+    w5.write_context_i32(1u8, 15i32)
+    w5.end_tag(m5s)
+    w5.end_tag(m5a)
+    assert (try decode_ap_rep(w5.as_bytes())).is_err()
+    assert (try KrbMessageView.parse(w5.as_bytes())).is_err()
+}

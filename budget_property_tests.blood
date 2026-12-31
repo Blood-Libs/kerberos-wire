@@ -1,0 +1,626 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property round-trip
+/// tests, and zero-trap fuzzing suites for `kerberos_wire`.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation View & Iterator Proofs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn walk_principal_zero_alloc(p: PrincipalNameView) -> u64 fails { KrbWireError } {
+    let acc: u64 = p.name_type.to_i32().to_u64()
+    let it: PrincipalNameIter = p.components()
+    loop {
+        let .Some(comp) = it.next()? else { break }
+        acc = acc * 31u64 + comp.len()
+        if comp.len() > 0u64 {
+            acc = acc ^ comp[0u64].to_u64()
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn walk_ticket_zero_alloc(t: TicketView) -> u64 fails { KrbWireError } {
+    let acc: u64 = t.tkt_vno.to_u64() + t.realm.len() + walk_principal_zero_alloc(t.sname)?
+    acc = acc + t.enc_part.etype.to_u64() + t.enc_part.cipher.len()
+    if t.enc_part.kvno is .Some(kv) {
+        acc = acc + kv.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_inspect_message(wire: [u8]) -> u64 fails { KrbWireError } {
+    let msg: KrbMessageView = KrbMessageView.parse(wire)?
+    msg.validate_all()?
+    let acc: u64 = 0u64
+    match msg {
+        .AsReq { msg: m } | .TgsReq { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64()
+            let pit: PaDataIter = m.padata()
+            loop {
+                let .Some(pa) = pit.next()? else { break }
+                acc = acc + pa.padata_type.to_u64() + pa.padata_value.len()
+            }
+            acc = acc + m.req_body.kdc_options.raw.to_u64() + m.req_body.realm.len() + m.req_body.nonce.to_u64()
+            if m.req_body.cname is .Some(cn) {
+                acc = acc + walk_principal_zero_alloc(cn)?
+            }
+            if m.req_body.sname is .Some(sn) {
+                acc = acc + walk_principal_zero_alloc(sn)?
+            }
+            let eit: EtypeIter = m.req_body.etypes()
+            loop {
+                let .Some(et) = eit.next()? else { break }
+                acc = acc + et.to_u64()
+            }
+            let ait: HostAddressIter = m.req_body.addresses()
+            loop {
+                let .Some(ad) = ait.next()? else { break }
+                acc = acc + ad.addr_type.to_u64() + ad.address.len()
+            }
+            let tit: TicketIter = m.req_body.additional_tickets()
+            loop {
+                let .Some(tv) = tit.next()? else { break }
+                acc = acc + walk_ticket_zero_alloc(tv)?
+            }
+        },
+        .AsRep { msg: m } | .TgsRep { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.crealm.len()
+            let pit: PaDataIter = m.padata()
+            loop {
+                let .Some(pa) = pit.next()? else { break }
+                acc = acc + pa.padata_type.to_u64() + pa.padata_value.len()
+            }
+            acc = acc + walk_principal_zero_alloc(m.cname)?
+            acc = acc + walk_ticket_zero_alloc(m.ticket)?
+            acc = acc + m.enc_part.etype.to_u64() + m.enc_part.cipher.len()
+        },
+        .ApReq { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.ap_options.raw.to_u64()
+            acc = acc + walk_ticket_zero_alloc(m.ticket)?
+            acc = acc + m.authenticator.etype.to_u64() + m.authenticator.cipher.len()
+        },
+        .ApRep { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.enc_part.etype.to_u64() + m.enc_part.cipher.len()
+        },
+        .KrbSafe { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.safe_body.user_data.len()
+            acc = acc + m.safe_body.s_address.addr_type.to_u64() + m.cksum.cksumtype.to_u64() + m.cksum.checksum.len()
+        },
+        .KrbPriv { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.enc_part.etype.to_u64() + m.enc_part.cipher.len()
+        },
+        .KrbCred { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.enc_part.cipher.len()
+            let tit: TicketIter = m.tickets()
+            loop {
+                let .Some(tv) = tit.next()? else { break }
+                acc = acc + walk_ticket_zero_alloc(tv)?
+            }
+        },
+        .KrbError { msg: m } => {
+            acc = acc + m.pvno.to_u64() + m.msg_type.to_u64() + m.error_code.to_u64() + m.susec.to_u64()
+            acc = acc + m.realm.len() + walk_principal_zero_alloc(m.sname)?
+            if m.cname is .Some(cn) {
+                acc = acc + walk_principal_zero_alloc(cn)?
+            }
+            if m.e_text is .Some(et) {
+                acc = acc + et.len()
+            }
+            if m.e_data is .Some(ed) {
+                acc = acc + ed.len()
+            }
+        },
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_inspect_authdata_and_ticket(tkt_wire: [u8], ad_wire: [u8]) -> u64 fails { KrbWireError } {
+    let tv: TicketView = TicketView.parse(tkt_wire)?
+    let acc: u64 = walk_ticket_zero_alloc(tv)?
+    let it: AuthorizationDataIter = AuthorizationDataIter.parse(ad_wire)?
+    loop {
+        let .Some(el) = it.next()? else { break }
+        acc = acc + el.ad_type.to_u64() + el.ad_data.len()
+    }
+    acc
+}
+
+test "budget_zero_alloc_all_10_message_types_and_iterators" {
+    let ts: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 12u8, 30u8, 0u8)?
+    let tkt: Ticket = Ticket {
+        tkt_vno: KRB5_PVNO,
+        realm: Realm.new("CORP.EXAMPLE")?,
+        sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"]),
+        enc_part: EncryptedData { etype: 18i32, kvno: .Some(2u32), cipher: [0x11u8, 0x22u8, 0x33u8, 0x44u8] },
+    }
+    let ed: EncryptedData = EncryptedData { etype: 18i32, kvno: .Some(1u32), cipher: [0xAAu8, 0xBBu8, 0xCCu8] }
+
+    let as_req_wire: Vec<u8> = encode_as_req(KdcReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AS_REQ,
+        padata: [PaData { padata_type: PA_ENC_TIMESTAMP, padata_value: [1u8, 2u8, 3u8] }],
+        req_body: KdcReqBody {
+            kdc_options: KerberosFlags.new(KDC_OPT_FORWARDABLE | KDC_OPT_RENEWABLE),
+            cname: .Some(PrincipalName.new(.Principal, ["alice"])),
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: .Some(PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"])),
+            from: .Some(ts),
+            till: ts,
+            rtime: .Some(ts),
+            nonce: 0x1234_5678u32,
+            etype: [18i32, 17i32, 23i32],
+            addresses: [HostAddress { addr_type: ADDR_IPV4, address: [10u8, 0u8, 0u8, 1u8] }],
+            enc_authorization_data: .Some(ed),
+            additional_tickets: [tkt],
+        },
+    })?
+
+    let as_rep_wire: Vec<u8> = encode_as_rep(KdcRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AS_REP,
+        padata: [PaData { padata_type: PA_ETYPE_INFO2, padata_value: [0x30u8, 0x00u8] }],
+        crealm: Realm.new("CORP.EXAMPLE")?,
+        cname: PrincipalName.new(.Principal, ["alice"]),
+        ticket: Ticket {
+            tkt_vno: KRB5_PVNO,
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"]),
+            enc_part: EncryptedData { etype: 18i32, kvno: .Some(2u32), cipher: [0x55u8, 0x66u8] },
+        },
+        enc_part: EncryptedData { etype: 18i32, kvno: .None, cipher: [0x77u8, 0x88u8] },
+    })?
+
+    let tgs_req_wire: Vec<u8> = encode_tgs_req(KdcReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_TGS_REQ,
+        padata: [PaData { padata_type: PA_TGS_REQ, padata_value: [0x6Eu8, 0x00u8] }],
+        req_body: KdcReqBody {
+            kdc_options: KerberosFlags.new(KDC_OPT_FORWARDABLE),
+            cname: .None,
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: .Some(PrincipalName.new(.SrvHst, ["http", "app.corp.example"])),
+            from: .None,
+            till: ts,
+            rtime: .None,
+            nonce: 99u32,
+            etype: [18i32, 17i32],
+            addresses: [],
+            enc_authorization_data: .None,
+            additional_tickets: [],
+        },
+    })?
+
+    let tgs_rep_wire: Vec<u8> = encode_tgs_rep(KdcRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_TGS_REP,
+        padata: [],
+        crealm: Realm.new("CORP.EXAMPLE")?,
+        cname: PrincipalName.new(.Principal, ["alice"]),
+        ticket: Ticket {
+            tkt_vno: KRB5_PVNO,
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: PrincipalName.new(.SrvHst, ["http", "app.corp.example"]),
+            enc_part: EncryptedData { etype: 18i32, kvno: .Some(3u32), cipher: [0x01u8, 0x02u8] },
+        },
+        enc_part: EncryptedData { etype: 18i32, kvno: .None, cipher: [0x03u8, 0x04u8] },
+    })?
+
+    let ap_req_wire: Vec<u8> = encode_ap_req(ApReq {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AP_REQ,
+        ap_options: KerberosFlags.new(AP_OPT_MUTUAL_REQUIRED),
+        ticket: Ticket {
+            tkt_vno: KRB5_PVNO,
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: PrincipalName.new(.SrvHst, ["http", "app.corp.example"]),
+            enc_part: EncryptedData { etype: 18i32, kvno: .Some(3u32), cipher: [0x01u8, 0x02u8] },
+        },
+        authenticator: EncryptedData { etype: 18i32, kvno: .None, cipher: [0x09u8, 0x0Au8] },
+    })?
+
+    let ap_rep_wire: Vec<u8> = encode_ap_rep(ApRep {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_AP_REP,
+        enc_part: EncryptedData { etype: 18i32, kvno: .None, cipher: [0x11u8, 0x22u8] },
+    })?
+
+    let safe_wire: Vec<u8> = encode_krb_safe(KrbSafe {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_SAFE,
+        safe_body: KrbSafeBody {
+            user_data: [0x41u8, 0x42u8],
+            timestamp: .Some(ts),
+            usec: .Some(500u32),
+            seq_number: .Some(1u32),
+            s_address: HostAddress { addr_type: ADDR_IPV4, address: [127u8, 0u8, 0u8, 1u8] },
+            r_address: .None,
+        },
+        cksum: Checksum { cksumtype: CKSUM_HMAC_SHA1_96_AES256, checksum: [0xAAu8, 0xBBu8] },
+    })?
+
+    let priv_wire: Vec<u8> = encode_krb_priv(KrbPriv {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_PRIV,
+        enc_part: EncryptedData { etype: 18i32, kvno: .None, cipher: [0x33u8, 0x44u8] },
+    })?
+
+    let cred_wire: Vec<u8> = encode_krb_cred(KrbCred {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_CRED,
+        tickets: [Ticket {
+            tkt_vno: KRB5_PVNO,
+            realm: Realm.new("CORP.EXAMPLE")?,
+            sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"]),
+            enc_part: EncryptedData { etype: 18i32, kvno: .Some(1u32), cipher: [0xFEu8] },
+        }],
+        enc_part: EncryptedData { etype: 0i32, kvno: .None, cipher: [0x01u8] },
+    })?
+
+    let err_wire: Vec<u8> = encode_krb_error(KrbError {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_ERROR,
+        ctime: .Some(ts),
+        cusec: .Some(77u32),
+        stime: ts,
+        susec: 88u32,
+        error_code: KDC_ERR_C_PRINCIPAL_UNKNOWN,
+        crealm: .Some(Realm.new("CORP.EXAMPLE")?),
+        cname: .Some(PrincipalName.new(.Principal, ["ghost"])),
+        realm: Realm.new("CORP.EXAMPLE")?,
+        sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"]),
+        e_text: .Some("CLIENT_NOT_FOUND"),
+        e_data: .Some([0x01u8, 0x02u8]),
+    })?
+
+    // Execute every single message under `@budget(max_heap_allocs: 0)`!
+    assert zero_alloc_inspect_message(as_req_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(as_rep_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(tgs_req_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(tgs_rep_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(ap_req_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(ap_rep_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(safe_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(priv_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(cred_wire.view_of())? > 0u64
+    assert zero_alloc_inspect_message(err_wire.view_of())? > 0u64
+
+    // Standalone TicketView + AuthorizationDataIter under 0 heap allocs
+    let tkt_wire: Vec<u8> = encode_ticket(Ticket {
+        tkt_vno: KRB5_PVNO,
+        realm: Realm.new("CORP.EXAMPLE")?,
+        sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE"]),
+        enc_part: EncryptedData { etype: 18i32, kvno: .Some(1u32), cipher: [0x12u8, 0x34u8] },
+    })?
+    let wad: DerWriter = DerWriter.new()
+    write_authorization_data(mut wad, [
+        AuthorizationDataElement { ad_type: AD_IF_RELEVANT, ad_data: [0xABu8] },
+        AuthorizationDataElement { ad_type: AD_WIN2K_PAC, ad_data: [0xCDu8, 0xEFu8] },
+    ])
+    assert zero_alloc_inspect_authdata_and_ticket(tkt_wire.view_of(), wad.as_bytes())? > 0u64
+}
+
+test "budget_zero_alloc_upstream_picky_krb_vectors" {
+    // Upstream picky-krb 0.14.0 `as_req` (184B) and `krb_cred` (78B) parsed strictly with 0 heap allocs.
+    let as_req_raw: [u8; 184] = [
+        106u8, 129u8, 181u8, 48u8, 129u8, 178u8, 161u8, 3u8, 2u8, 1u8, 5u8, 162u8, 3u8, 2u8, 1u8, 10u8,
+        163u8, 26u8, 48u8, 24u8, 48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 150u8, 162u8, 2u8, 4u8, 0u8,
+        48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 149u8, 162u8, 2u8, 4u8, 0u8, 164u8, 129u8, 137u8, 48u8,
+        129u8, 134u8, 160u8, 7u8, 3u8, 5u8, 0u8, 0u8, 0u8, 0u8, 16u8, 161u8, 19u8, 48u8, 17u8, 160u8,
+        3u8, 2u8, 1u8, 1u8, 161u8, 10u8, 48u8, 8u8, 27u8, 6u8, 109u8, 121u8, 117u8, 115u8, 101u8, 114u8,
+        162u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 163u8,
+        32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 23u8, 48u8, 21u8, 27u8, 6u8, 107u8, 114u8,
+        98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8,
+        77u8, 165u8, 17u8, 24u8, 15u8, 50u8, 48u8, 50u8, 49u8, 49u8, 50u8, 50u8, 57u8, 49u8, 48u8, 51u8,
+        54u8, 48u8, 54u8, 90u8, 167u8, 6u8, 2u8, 4u8, 29u8, 32u8, 235u8, 11u8, 168u8, 26u8, 48u8, 24u8,
+        2u8, 1u8, 18u8, 2u8, 1u8, 17u8, 2u8, 1u8, 20u8, 2u8, 1u8, 19u8, 2u8, 1u8, 16u8, 2u8, 1u8, 23u8,
+        2u8, 1u8, 25u8, 2u8, 1u8, 26u8,
+    ]
+    let cred_raw: [u8; 78] = [
+        0x76u8, 0x4Cu8, 0x30u8, 0x4Au8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x05u8, 0xA1u8, 0x03u8, 0x02u8,
+        0x01u8, 0x16u8, 0xA2u8, 0x2Fu8, 0x30u8, 0x2Du8, 0x61u8, 0x2Bu8, 0x30u8, 0x29u8, 0xA0u8, 0x03u8,
+        0x02u8, 0x01u8, 0x05u8, 0xA1u8, 0x03u8, 0x1Bu8, 0x01u8, 0x52u8, 0xA2u8, 0x0Eu8, 0x30u8, 0x0Cu8,
+        0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x01u8, 0xA1u8, 0x05u8, 0x30u8, 0x03u8, 0x1Bu8, 0x01u8, 0x73u8,
+        0xA3u8, 0x0Du8, 0x30u8, 0x0Bu8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x12u8, 0xA2u8, 0x04u8, 0x04u8,
+        0x02u8, 0xAAu8, 0xBBu8, 0xA3u8, 0x0Du8, 0x30u8, 0x0Bu8, 0xA0u8, 0x03u8, 0x02u8, 0x01u8, 0x12u8,
+        0xA2u8, 0x04u8, 0x04u8, 0x02u8, 0xAAu8, 0xBBu8,
+    ]
+    assert zero_alloc_inspect_message(as_req_raw)? > 0u64
+    assert zero_alloc_inspect_message(cred_raw)? > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reiterate_check(wire: [u8]) -> u64 fails { KrbWireError } {
+    let msg: KrbMessageView = KrbMessageView.parse(wire)?
+    match msg {
+        .AsReq { msg: m } => {
+            // Re-iterating etypes twice from the same view must yield identical counts.
+            let c1: u64 = 0u64
+            let it1: EtypeIter = m.req_body.etypes()
+            loop {
+                let .Some(_) = it1.next()? else { break }
+                c1 += 1u64
+            }
+            let c2: u64 = 0u64
+            let it2: EtypeIter = m.req_body.etypes()
+            loop {
+                let .Some(_) = it2.next()? else { break }
+                c2 += 1u64
+            }
+            assert c1 == c2 && c1 == 8u64
+            c1 + c2
+        },
+        _ => 0u64,
+    }
+}
+
+test "budget_zero_alloc_iterator_reentrancy" {
+    let as_req_raw: [u8; 184] = [
+        106u8, 129u8, 181u8, 48u8, 129u8, 178u8, 161u8, 3u8, 2u8, 1u8, 5u8, 162u8, 3u8, 2u8, 1u8, 10u8,
+        163u8, 26u8, 48u8, 24u8, 48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 150u8, 162u8, 2u8, 4u8, 0u8,
+        48u8, 10u8, 161u8, 4u8, 2u8, 2u8, 0u8, 149u8, 162u8, 2u8, 4u8, 0u8, 164u8, 129u8, 137u8, 48u8,
+        129u8, 134u8, 160u8, 7u8, 3u8, 5u8, 0u8, 0u8, 0u8, 0u8, 16u8, 161u8, 19u8, 48u8, 17u8, 160u8,
+        3u8, 2u8, 1u8, 1u8, 161u8, 10u8, 48u8, 8u8, 27u8, 6u8, 109u8, 121u8, 117u8, 115u8, 101u8, 114u8,
+        162u8, 13u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8, 77u8, 163u8,
+        32u8, 48u8, 30u8, 160u8, 3u8, 2u8, 1u8, 2u8, 161u8, 23u8, 48u8, 21u8, 27u8, 6u8, 107u8, 114u8,
+        98u8, 116u8, 103u8, 116u8, 27u8, 11u8, 69u8, 88u8, 65u8, 77u8, 80u8, 76u8, 69u8, 46u8, 67u8, 79u8,
+        77u8, 165u8, 17u8, 24u8, 15u8, 50u8, 48u8, 50u8, 49u8, 49u8, 50u8, 50u8, 57u8, 49u8, 48u8, 51u8,
+        54u8, 48u8, 54u8, 90u8, 167u8, 6u8, 2u8, 4u8, 29u8, 32u8, 235u8, 11u8, 168u8, 26u8, 48u8, 24u8,
+        2u8, 1u8, 18u8, 2u8, 1u8, 17u8, 2u8, 1u8, 20u8, 2u8, 1u8, 19u8, 2u8, 1u8, 16u8, 2u8, 1u8, 23u8,
+        2u8, 1u8, 25u8, 2u8, 1u8, 26u8,
+    ]
+    assert zero_alloc_reiterate_check(as_req_raw)? == 16u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ia5_str(mut t: std.Tape, min_len: u64, span: u64) -> str fails { KrbWireError } {
+    let n: u64 = min_len + t.pick(span)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(38u64)
+        let ch: u8 = if p < 26u64 {
+            (65u64 + p).to_u8()
+        } else if p < 36u64 {
+            (48u64 + (p - 26u64)).to_u8()
+        } else if p == 36u64 {
+            0x2Eu8
+        } else {
+            0x2Du8
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    ia5_bytes_to_str(b.view_of(), 0u64)?
+}
+
+priv fn draw_vec_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_time(mut t: std.Tape) -> KerberosTime fails { KrbWireError } {
+    let year: u16 = 2020u16 + t.pick(20u64).to_u16()
+    let month: u8 = 1u8 + t.pick(12u64).to_u8()
+    let dim: u8 = days_in_month(year, month)
+    let day: u8 = 1u8 + t.pick(dim.to_u64()).to_u8()
+    let hour: u8 = t.pick(24u64).to_u8()
+    let minute: u8 = t.pick(60u64).to_u8()
+    let second: u8 = t.pick(60u64).to_u8()
+    KerberosTime.new(year, month, day, hour, minute, second)?
+}
+
+priv fn draw_principal(mut t: std.Tape) -> PrincipalName fails { KrbWireError } {
+    let nt_idx: u64 = t.pick(5u64)
+    let nt: NameType = match nt_idx {
+        0u64 => .Principal,
+        1u64 => .SrvInst,
+        2u64 => .SrvHst,
+        3u64 => .Enterprise,
+        _ => .Unknown,
+    }
+    let count: u64 = 1u64 + t.pick(3u64)
+    let comps: Vec<str> = []
+    let i: u64 = 0u64
+    while i < count {
+        comps.push(draw_ia5_str(mut t, 1u64, 10u64)?)
+        i += 1u64
+    }
+    PrincipalName { name_type: nt, name_string: comps }
+}
+
+priv fn draw_enc_data(mut t: std.Tape) -> EncryptedData {
+    let etype: i32 = match t.pick(4u64) {
+        0u64 => ETYPE_AES256_CTS_HMAC_SHA1_96,
+        1u64 => ETYPE_AES128_CTS_HMAC_SHA1_96,
+        2u64 => ETYPE_AES256_CTS_HMAC_SHA384_192,
+        _ => ETYPE_RC4_HMAC,
+    }
+    let kvno: Option<u32> = if t.pick(2u64) == 0u64 {
+        .None
+    } else {
+        .Some(1u32 + t.pick(1000u64).to_u32())
+    }
+    EncryptedData { etype, kvno, cipher: draw_vec_bytes(mut t, 48u64) }
+}
+
+test "prop_kdc_req_and_rep_roundtrip_owned_and_view" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..15u64 {
+        let is_tgs: bool = t.pick(2u64) == 1u64
+        let msg_type: i32 = if is_tgs { MSG_TYPE_TGS_REQ } else { MSG_TYPE_AS_REQ }
+        let pa_count: u64 = t.pick(3u64)
+        let padata: Vec<PaData> = []
+        let pi: u64 = 0u64
+        while pi < pa_count {
+            padata.push(PaData {
+                padata_type: 1i32 + t.pick(200u64).to_i32(),
+                padata_value: draw_vec_bytes(mut t, 24u64),
+            })
+            pi += 1u64
+        }
+        let et_count: u64 = 1u64 + t.pick(4u64)
+        let etypes: Vec<i32> = []
+        let ei: u64 = 0u64
+        while ei < et_count {
+            etypes.push(16i32 + t.pick(10u64).to_i32())
+            ei += 1u64
+        }
+        let addrs: Vec<HostAddress> = if t.pick(2u64) == 0u64 {
+            []
+        } else {
+            [HostAddress { addr_type: ADDR_IPV4, address: [10u8, 0u8, 0u8, t.pick(255u64).to_u8()] }]
+        }
+        let req: KdcReq = KdcReq {
+            pvno: KRB5_PVNO,
+            msg_type,
+            padata,
+            req_body: KdcReqBody {
+                kdc_options: KerberosFlags.new(t.pick(0x1_0000_0000u64).to_u32()),
+                cname: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_principal(mut t)?) },
+                realm: Realm { value: draw_ia5_str(mut t, 2u64, 14u64)? },
+                sname: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_principal(mut t)?) },
+                from: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_time(mut t)?) },
+                till: draw_time(mut t)?,
+                rtime: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_time(mut t)?) },
+                nonce: t.pick(0x1_0000_0000u64).to_u32(),
+                etype: etypes,
+                addresses: addrs,
+                enc_authorization_data: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_enc_data(mut t)) },
+                additional_tickets: [],
+            },
+        }
+        let wire: Vec<u8> = if is_tgs { encode_tgs_req(req)? } else { encode_as_req(req)? }
+        let dec: KdcReq = if is_tgs { decode_tgs_req(wire.view_of())? } else { decode_as_req(wire.view_of())? }
+        assert dec == req
+        assert zero_alloc_inspect_message(wire.view_of())? > 0u64
+    }
+}
+
+test "prop_krb_error_and_ap_roundtrip_owned_and_view" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..15u64 {
+        let kerr: KrbError = KrbError {
+            pvno: KRB5_PVNO,
+            msg_type: MSG_TYPE_KRB_ERROR,
+            ctime: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_time(mut t)?) },
+            cusec: if t.pick(2u64) == 0u64 { .None } else { .Some(t.pick(1_000_000u64).to_u32()) },
+            stime: draw_time(mut t)?,
+            susec: t.pick(1_000_000u64).to_u32(),
+            error_code: t.pick(87u64).to_i32(),
+            crealm: if t.pick(2u64) == 0u64 { .None } else { .Some(Realm { value: draw_ia5_str(mut t, 1u64, 12u64)? }) },
+            cname: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_principal(mut t)?) },
+            realm: Realm { value: draw_ia5_str(mut t, 1u64, 12u64)? },
+            sname: draw_principal(mut t)?,
+            e_text: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_ia5_str(mut t, 0u64, 24u64)?) },
+            e_data: if t.pick(2u64) == 0u64 { .None } else { .Some(draw_vec_bytes(mut t, 32u64)) },
+        }
+        let wire: Vec<u8> = encode_krb_error(kerr)?
+        let dec: KrbError = decode_krb_error(wire.view_of())?
+        assert dec == kerr
+        assert zero_alloc_inspect_message(wire.view_of())? > 0u64
+
+        // Also round-trip AP-REQ
+        let ap: ApReq = ApReq {
+            pvno: KRB5_PVNO,
+            msg_type: MSG_TYPE_AP_REQ,
+            ap_options: KerberosFlags.new(t.pick(0x1_0000_0000u64).to_u32()),
+            ticket: Ticket {
+                tkt_vno: KRB5_PVNO,
+                realm: Realm { value: draw_ia5_str(mut t, 1u64, 12u64)? },
+                sname: draw_principal(mut t)?,
+                enc_part: draw_enc_data(mut t),
+            },
+            authenticator: draw_enc_data(mut t),
+        }
+        let ap_wire: Vec<u8> = encode_ap_req(ap)?
+        let ap_dec: ApReq = decode_ap_req(ap_wire.view_of())?
+        assert ap_dec == ap
+        assert zero_alloc_inspect_message(ap_wire.view_of())? > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing on Arbitrary & Mutated DER Inputs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_all(buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let vr: Result<u64, KrbWireError> = try zero_alloc_inspect_message(buf)
+    if vr is .Ok(v) {
+        acc = acc + v
+    }
+    let mr: Result<KrbMessage, KrbWireError> = try decode_message(buf)
+    if mr is .Ok(_) {
+        acc = acc + 1u64
+    }
+    let tr: Result<Ticket, KrbWireError> = try decode_ticket(buf)
+    if tr is .Ok(_) {
+        acc = acc + 2u64
+    }
+    let r: DerReader = DerReader.new(buf)
+    if (try r.read_tlv()).is_ok() {
+        acc = acc + 4u64
+    }
+    acc
+}
+
+test "fuzz_zero_traps_random_and_mutated_kerberos_frames" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1) Pure random byte buffers
+    for _ in 0u64..40u64 {
+        let buf: Vec<u8> = draw_vec_bytes(mut t, 96u64)
+        let _ = fuzz_try_all(buf.view_of())
+    }
+
+    // 2) Prefix truncations and single-byte mutations of a real AP-REQ and KRB-ERROR
+    let ts: KerberosTime = KerberosTime.new(2026u16, 12u8, 31u8, 9u8, 0u8, 0u8)?
+    let base_err: Vec<u8> = encode_krb_error(KrbError {
+        pvno: KRB5_PVNO,
+        msg_type: MSG_TYPE_KRB_ERROR,
+        ctime: .None,
+        cusec: .None,
+        stime: ts,
+        susec: 100u32,
+        error_code: KDC_ERR_PREAUTH_REQUIRED,
+        crealm: .Some(Realm.new("CORP.COM")?),
+        cname: .Some(PrincipalName.new(.Principal, ["alice"])),
+        realm: Realm.new("CORP.COM")?,
+        sname: PrincipalName.new(.SrvInst, ["krbtgt", "CORP.COM"]),
+        e_text: .Some("PREAUTH"),
+        e_data: .Some([0x01u8, 0x02u8, 0x03u8]),
+    })?
+
+    // Every strict prefix truncation must cleanly fail (never trap)
+    let cut: u64 = 0u64
+    while cut < base_err.len() {
+        let prefix: [u8] = base_err.view_of()[0u64..cut]
+        assert (try KrbMessageView.parse(prefix)).is_err()
+        assert (try decode_message(prefix)).is_err()
+        cut += 1u64
+    }
+
+    // Mutate random offsets in the valid frame -> must never trap
+    for _ in 0u64..40u64 {
+        let mut_buf: Vec<u8> = base_err.clone()
+        let idx: u64 = t.pick(mut_buf.len())
+        let xor_mask: u8 = (1u64 + t.pick(255u64)).to_u8()
+        mut_buf[idx] = mut_buf[idx] ^ xor_mask
+        let _ = fuzz_try_all(mut_buf.view_of())
+    }
+}

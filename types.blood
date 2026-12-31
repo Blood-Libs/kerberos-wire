@@ -1,0 +1,711 @@
+/// Core RFC 4120 Kerberos v5 owned data structures and DER decoders.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// Helper: IA5 `[u8]` -> owned `str` and slice -> `Vec<u8>`
+// ---------------------------------------------------------------------------
+
+/// Convert validated IA5/ASCII bytes into an owned `str`.
+pub fn ia5_bytes_to_str(bytes: [u8], offset: u64) -> str fails { KrbWireError } {
+    validate_ia5_bytes(bytes, offset)?
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .InvalidGeneralString { offset },
+    }
+}
+
+/// Copy a byte slice `[u8]` into an owned `Vec<u8>`.
+pub fn slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.1 — Realm
+// ---------------------------------------------------------------------------
+
+/// Kerberos Realm (`KerberosString ::= GeneralString (IA5String)`).
+@derive(Eq, Show)
+pub struct Realm {
+    pub value: str
+}
+
+/// Create a validated `Realm` from a string (must be 7-bit IA5/ASCII).
+pub fn Realm.new(value: str) -> Realm fails { KrbWireError } {
+    validate_ia5_str(value, 0u64)?
+    Realm { value: value.clone() }
+}
+
+/// Borrow the underlying realm string.
+@inline(always)
+pub fn Realm.as_str(r: Realm) -> view str {
+    r.value
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.2 & §6.2 — NameType & PrincipalName
+// ---------------------------------------------------------------------------
+
+/// Kerberos principal name type (`RFC 4120 §6.2` & MS-KILE).
+@derive(Copy, Eq, Show)
+pub enum NameType {
+    /// `NT-UNKNOWN` (0) — Name type not known.
+    Unknown
+    /// `NT-PRINCIPAL` (1) — Just the name of the principal as in DCE, or for users.
+    Principal
+    /// `NT-SRV-INST` (2) — Service and other unique instance (`krbtgt`).
+    SrvInst
+    /// `NT-SRV-HST` (3) — Service with host name as instance (`telnet`, `rcommands`).
+    SrvHst
+    /// `NT-SRV-XHST` (4) — Service with host as remaining components.
+    SrvXhst
+    /// `NT-UID` (5) — Unique ID.
+    Uid
+    /// `NT-X500-PRINCIPAL` (6) — Encoded X.509 Distinguished name (RFC 2253).
+    X500Principal
+    /// `NT-SMTP-NAME` (7) — Name in form of SMTP email name (`user@domain`).
+    SmtpName
+    /// `NT-ENTERPRISE` (10) — Enterprise name (RFC 6806 / MS-KILE).
+    Enterprise
+    /// Any other registered or vendor-specific name type integer.
+    Other { raw: i32 }
+}
+
+/// Convert raw RFC 4120 `name-type` integer into `NameType`.
+@inline(always)
+pub fn NameType.from_i32(raw: i32) -> NameType {
+    match raw {
+        0i32 => .Unknown,
+        1i32 => .Principal,
+        2i32 => .SrvInst,
+        3i32 => .SrvHst,
+        4i32 => .SrvXhst,
+        5i32 => .Uid,
+        6i32 => .X500Principal,
+        7i32 => .SmtpName,
+        10i32 => .Enterprise,
+        _ => .Other { raw },
+    }
+}
+
+/// Convert `NameType` back to its wire `i32` value.
+@inline(always)
+pub fn NameType.to_i32(nt: NameType) -> i32 {
+    match nt {
+        .Unknown => 0i32,
+        .Principal => 1i32,
+        .SrvInst => 2i32,
+        .SrvHst => 3i32,
+        .SrvXhst => 4i32,
+        .Uid => 5i32,
+        .X500Principal => 6i32,
+        .SmtpName => 7i32,
+        .Enterprise => 10i32,
+        .Other { raw } => raw,
+    }
+}
+
+/// RFC 4120 §5.2.2 `PrincipalName`:
+/// ```text
+/// PrincipalName ::= SEQUENCE {
+///     name-type   [0] Int32,
+///     name-string [1] SEQUENCE OF KerberosString
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct PrincipalName {
+    pub name_type: NameType
+    pub name_string: Vec<str>
+}
+
+/// Construct a `PrincipalName` from a `NameType` and component strings.
+pub fn PrincipalName.new(name_type: NameType, move name_string: Vec<str>) -> PrincipalName {
+    PrincipalName { name_type, name_string }
+}
+
+/// Join principal components with `'/'` (e.g., `"krbtgt/EXAMPLE.COM"`).
+pub fn PrincipalName.format_slash(p: PrincipalName) -> str {
+    std.text.join(p.name_string, "/")
+}
+
+/// Decode a `PrincipalName` from `(data, mut cur)`.
+pub fn decode_principal_name_cur(data: [u8], mut cur: DerCursor) -> PrincipalName fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let nt_raw: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let names_seq: DerCursor = c1.read_sequence(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    let parts: Vec<str> = []
+    while !names_seq.is_empty() {
+        let off: u64 = names_seq.pos
+        let (s, e): (u64, u64) = names_seq.read_general_string_span(data)?
+        parts.push(ia5_bytes_to_str(data[s..e], off)?)
+    }
+    PrincipalName {
+        name_type: NameType.from_i32(nt_raw),
+        name_string: parts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.9 — EncryptedData, EncryptionKey, Checksum
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.2.9 `EncryptedData`:
+/// ```text
+/// EncryptedData ::= SEQUENCE {
+///     etype  [0] Int32,
+///     kvno   [1] UInt32 OPTIONAL,
+///     cipher [2] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct EncryptedData {
+    pub etype: i32
+    pub kvno: Option<u32>
+    pub cipher: Vec<u8>
+}
+
+/// Decode `EncryptedData` from `(data, mut cur)`.
+pub fn decode_encrypted_data_cur(data: [u8], mut cur: DerCursor) -> EncryptedData fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let etype: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let kvno: Option<u32> = match seq.read_optional_context(data, 1u8)? {
+        .Some(c1_in) => {
+            let c1: DerCursor = c1_in
+            let v: u32 = c1.read_u32(data)?
+            c1.expect_eof()?
+            .Some(v)
+        },
+        .None => .None,
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let (cs, ce): (u64, u64) = c2.read_octet_string_span(data)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    EncryptedData {
+        etype,
+        kvno,
+        cipher: slice_to_vec(data[cs..ce]),
+    }
+}
+
+/// RFC 4120 §5.2.9 `EncryptionKey`:
+/// ```text
+/// EncryptionKey ::= SEQUENCE {
+///     keytype  [0] Int32,
+///     keyvalue [1] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct EncryptionKey {
+    pub keytype: i32
+    pub keyvalue: Vec<u8>
+}
+
+/// Decode `EncryptionKey` from `(data, mut cur)`.
+pub fn decode_encryption_key_cur(data: [u8], mut cur: DerCursor) -> EncryptionKey fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let keytype: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (ks, ke): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    EncryptionKey {
+        keytype,
+        keyvalue: slice_to_vec(data[ks..ke]),
+    }
+}
+
+/// RFC 4120 §5.2.9 `Checksum`:
+/// ```text
+/// Checksum ::= SEQUENCE {
+///     cksumtype [0] Int32,
+///     checksum  [1] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct Checksum {
+    pub cksumtype: i32
+    pub checksum: Vec<u8>
+}
+
+/// Decode `Checksum` from `(data, mut cur)`.
+pub fn decode_checksum_cur(data: [u8], mut cur: DerCursor) -> Checksum fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let cksumtype: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (cs, ce): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    Checksum {
+        cksumtype,
+        checksum: slice_to_vec(data[cs..ce]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.5 — HostAddress
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.2.5 `HostAddress`:
+/// ```text
+/// HostAddress ::= SEQUENCE {
+///     addr-type [0] Int32,
+///     address   [1] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct HostAddress {
+    pub addr_type: i32
+    pub address: Vec<u8>
+}
+
+/// Decode `HostAddress` from `(data, mut cur)`.
+pub fn decode_host_address_cur(data: [u8], mut cur: DerCursor) -> HostAddress fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let addr_type: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (as_, ae): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    HostAddress {
+        addr_type,
+        address: slice_to_vec(data[as_..ae]),
+    }
+}
+
+/// Decode `HostAddresses ::= SEQUENCE OF HostAddress` from `(data, mut cur)`.
+pub fn decode_host_addresses_cur(data: [u8], mut cur: DerCursor) -> Vec<HostAddress> fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let out: Vec<HostAddress> = []
+    while !seq.is_empty() {
+        out.push(decode_host_address_cur(data, mut seq)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.7 — PaData
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.2.7 `PA-DATA`:
+/// ```text
+/// PA-DATA ::= SEQUENCE {
+///     padata-type  [1] Int32,
+///     padata-value [2] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct PaData {
+    pub padata_type: i32
+    pub padata_value: Vec<u8>
+}
+
+/// Decode `PA-DATA` from `(data, mut cur)`.
+pub fn decode_padata_cur(data: [u8], mut cur: DerCursor) -> PaData fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let padata_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let (ps, pe): (u64, u64) = c2.read_octet_string_span(data)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    PaData {
+        padata_type,
+        padata_value: slice_to_vec(data[ps..pe]),
+    }
+}
+
+/// Decode `SEQUENCE OF PA-DATA` from `(data, mut cur)`.
+pub fn decode_padata_seq_cur(data: [u8], mut cur: DerCursor) -> Vec<PaData> fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let out: Vec<PaData> = []
+    while !seq.is_empty() {
+        out.push(decode_padata_cur(data, mut seq)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.6 — AuthorizationDataElement
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.2.6 element of `AuthorizationData`:
+/// ```text
+/// SEQUENCE {
+///     ad-type [0] Int32,
+///     ad-data [1] OCTET STRING
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct AuthorizationDataElement {
+    pub ad_type: i32
+    pub ad_data: Vec<u8>
+}
+
+/// Decode one `AuthorizationDataElement` from `(data, mut cur)`.
+pub fn decode_authorization_data_element_cur(data: [u8], mut cur: DerCursor) -> AuthorizationDataElement fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let ad_type: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let (ds, de): (u64, u64) = c1.read_octet_string_span(data)?
+    c1.expect_eof()?
+    seq.expect_eof()?
+
+    AuthorizationDataElement {
+        ad_type,
+        ad_data: slice_to_vec(data[ds..de]),
+    }
+}
+
+/// Decode `AuthorizationData ::= SEQUENCE OF AuthorizationDataElement` from raw DER bytes.
+pub fn decode_authorization_data(data: [u8]) -> Vec<AuthorizationDataElement> fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let seq: DerCursor = cur.read_sequence(data)?
+    cur.expect_eof()?
+    let out: Vec<AuthorizationDataElement> = []
+    while !seq.is_empty() {
+        out.push(decode_authorization_data_element_cur(data, mut seq)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.3 — Ticket (`[APPLICATION 1]`)
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.3 `Ticket`:
+/// ```text
+/// Ticket ::= [APPLICATION 1] SEQUENCE {
+///     tkt-vno  [0] INTEGER (5),
+///     realm    [1] Realm,
+///     sname    [2] PrincipalName,
+///     enc-part [3] EncryptedData
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct Ticket {
+    pub tkt_vno: i32
+    pub realm: Realm
+    pub sname: PrincipalName
+    pub enc_part: EncryptedData
+}
+
+/// Decode a `[APPLICATION 1] Ticket` from `(data, mut cur)`.
+pub fn decode_ticket_cur(data: [u8], mut cur: DerCursor) -> Ticket fails { KrbWireError } {
+    let app: DerCursor = cur.read_application(data, APP_TICKET)?
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let tkt_vno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if tkt_vno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: tkt_vno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let realm_off: u64 = c1.pos
+    let (rs, re): (u64, u64) = c1.read_general_string_span(data)?
+    c1.expect_eof()?
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let sname: PrincipalName = decode_principal_name_cur(data, mut c2)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedData = decode_encrypted_data_cur(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    Ticket {
+        tkt_vno,
+        realm: Realm { value: ia5_bytes_to_str(data[rs..re], realm_off)? },
+        sname,
+        enc_part,
+    }
+}
+
+/// Decode a standalone `[APPLICATION 1] Ticket` from raw DER bytes (no trailing bytes allowed).
+pub fn decode_ticket(data: [u8]) -> Ticket fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let tkt: Ticket = decode_ticket_cur(data, mut cur)?
+    cur.expect_eof()?
+    tkt
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.4.1 — KdcReqBody
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.4.1 `KDC-REQ-BODY`:
+/// ```text
+/// KDC-REQ-BODY ::= SEQUENCE {
+///     kdc-options            [0] KDCOptions,
+///     cname                  [1] PrincipalName OPTIONAL,
+///     realm                  [2] Realm,
+///     sname                  [3] PrincipalName OPTIONAL,
+///     from                   [4] KerberosTime OPTIONAL,
+///     till                   [5] KerberosTime,
+///     rtime                  [6] KerberosTime OPTIONAL,
+///     nonce                  [7] UInt32,
+///     etype                  [8] SEQUENCE OF Int32,
+///     addresses              [9] HostAddresses OPTIONAL,
+///     enc-authorization-data [10] EncryptedData OPTIONAL,
+///     additional-tickets     [11] SEQUENCE OF Ticket OPTIONAL
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct KdcReqBody {
+    pub kdc_options: KerberosFlags
+    pub cname: Option<PrincipalName>
+    pub realm: Realm
+    pub sname: Option<PrincipalName>
+    pub from: Option<KerberosTime>
+    pub till: KerberosTime
+    pub rtime: Option<KerberosTime>
+    pub nonce: u32
+    pub etype: Vec<i32>
+    pub addresses: Vec<HostAddress>
+    pub enc_authorization_data: Option<EncryptedData>
+    pub additional_tickets: Vec<Ticket>
+}
+
+/// Decode `KDC-REQ-BODY` from `(data, mut cur)`.
+pub fn decode_kdc_req_body_cur(data: [u8], mut cur: DerCursor) -> KdcReqBody fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let kdc_options: KerberosFlags = c0.read_kerberos_flags(data)?
+    c0.expect_eof()?
+
+    let cname: Option<PrincipalName> = match seq.read_optional_context(data, 1u8)? {
+        .Some(c1_in) => {
+            let c1: DerCursor = c1_in
+            let p: PrincipalName = decode_principal_name_cur(data, mut c1)?
+            c1.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let realm_off: u64 = c2.pos
+    let (rs, re): (u64, u64) = c2.read_general_string_span(data)?
+    c2.expect_eof()?
+
+    let sname: Option<PrincipalName> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let p: PrincipalName = decode_principal_name_cur(data, mut c3)?
+            c3.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let from: Option<KerberosTime> = match seq.read_optional_context(data, 4u8)? {
+        .Some(c4_in) => {
+            let c4: DerCursor = c4_in
+            let t: KerberosTime = c4.read_kerberos_time(data)?
+            c4.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let till: KerberosTime = c5.read_kerberos_time(data)?
+    c5.expect_eof()?
+
+    let rtime: Option<KerberosTime> = match seq.read_optional_context(data, 6u8)? {
+        .Some(c6_in) => {
+            let c6: DerCursor = c6_in
+            let t: KerberosTime = c6.read_kerberos_time(data)?
+            c6.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let c7: DerCursor = seq.read_context(data, 7u8)?
+    let nonce: u32 = c7.read_u32(data)?
+    c7.expect_eof()?
+
+    let c8: DerCursor = seq.read_context(data, 8u8)?
+    let etype_seq: DerCursor = c8.read_sequence(data)?
+    c8.expect_eof()?
+    let etype: Vec<i32> = []
+    while !etype_seq.is_empty() {
+        etype.push(etype_seq.read_i32(data)?)
+    }
+
+    let addresses: Vec<HostAddress> = match seq.read_optional_context(data, 9u8)? {
+        .Some(c9_in) => {
+            let c9: DerCursor = c9_in
+            let list: Vec<HostAddress> = decode_host_addresses_cur(data, mut c9)?
+            c9.expect_eof()?
+            list
+        },
+        .None => [],
+    }
+
+    let enc_authorization_data: Option<EncryptedData> = match seq.read_optional_context(data, 10u8)? {
+        .Some(c10_in) => {
+            let c10: DerCursor = c10_in
+            let ed: EncryptedData = decode_encrypted_data_cur(data, mut c10)?
+            c10.expect_eof()?
+            .Some(ed)
+        },
+        .None => .None,
+    }
+
+    let additional_tickets: Vec<Ticket> = match seq.read_optional_context(data, 11u8)? {
+        .Some(c11_in) => {
+            let c11: DerCursor = c11_in
+            let tkts_seq: DerCursor = c11.read_sequence(data)?
+            c11.expect_eof()?
+            let list: Vec<Ticket> = []
+            while !tkts_seq.is_empty() {
+                list.push(decode_ticket_cur(data, mut tkts_seq)?)
+            }
+            list
+        },
+        .None => [],
+    }
+
+    seq.expect_eof()?
+
+    KdcReqBody {
+        kdc_options,
+        cname,
+        realm: Realm { value: ia5_bytes_to_str(data[rs..re], realm_off)? },
+        sname,
+        from,
+        till,
+        rtime,
+        nonce,
+        etype,
+        addresses,
+        enc_authorization_data,
+        additional_tickets,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.6.1 — KrbSafeBody
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.6.1 `KRB-SAFE-BODY`:
+/// ```text
+/// KRB-SAFE-BODY ::= SEQUENCE {
+///     user-data  [0] OCTET STRING,
+///     timestamp  [1] KerberosTime OPTIONAL,
+///     usec       [2] Microseconds OPTIONAL,
+///     seq-number [3] UInt32 OPTIONAL,
+///     s-address  [4] HostAddress,
+///     r-address  [5] HostAddress OPTIONAL
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct KrbSafeBody {
+    pub user_data: Vec<u8>
+    pub timestamp: Option<KerberosTime>
+    pub usec: Option<u32>
+    pub seq_number: Option<u32>
+    pub s_address: HostAddress
+    pub r_address: Option<HostAddress>
+}
+
+/// Decode `KRB-SAFE-BODY` from `(data, mut cur)`.
+pub fn decode_krb_safe_body_cur(data: [u8], mut cur: DerCursor) -> KrbSafeBody fails { KrbWireError } {
+    let seq: DerCursor = cur.read_sequence(data)?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let (us, ue): (u64, u64) = c0.read_octet_string_span(data)?
+    c0.expect_eof()?
+
+    let timestamp: Option<KerberosTime> = match seq.read_optional_context(data, 1u8)? {
+        .Some(c1_in) => {
+            let c1: DerCursor = c1_in
+            let t: KerberosTime = c1.read_kerberos_time(data)?
+            c1.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let usec: Option<u32> = match seq.read_optional_context(data, 2u8)? {
+        .Some(c2_in) => {
+            let c2: DerCursor = c2_in
+            let u: u32 = c2.read_microseconds(data)?
+            c2.expect_eof()?
+            .Some(u)
+        },
+        .None => .None,
+    }
+
+    let seq_number: Option<u32> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let n: u32 = c3.read_u32(data)?
+            c3.expect_eof()?
+            .Some(n)
+        },
+        .None => .None,
+    }
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let s_address: HostAddress = decode_host_address_cur(data, mut c4)?
+    c4.expect_eof()?
+
+    let r_address: Option<HostAddress> = match seq.read_optional_context(data, 5u8)? {
+        .Some(c5_in) => {
+            let c5: DerCursor = c5_in
+            let a: HostAddress = decode_host_address_cur(data, mut c5)?
+            c5.expect_eof()?
+            .Some(a)
+        },
+        .None => .None,
+    }
+
+    seq.expect_eof()?
+
+    KrbSafeBody {
+        user_data: slice_to_vec(data[us..ue]),
+        timestamp,
+        usec,
+        seq_number,
+        s_address,
+        r_address,
+    }
+}

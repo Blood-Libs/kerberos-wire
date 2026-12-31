@@ -1,0 +1,372 @@
+/// RFC 4120, RFC 3961, RFC 4121, RFC 4556, RFC 8009, and MS-KILE protocol constants.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// Protocol Version & Nesting Limit
+// ---------------------------------------------------------------------------
+
+/// Kerberos Version 5 protocol and ticket version number (`pvno` / `tkt-vno`).
+pub const KRB5_PVNO: i32 = 5i32
+
+/// Maximum ASN.1 constructed nesting depth accepted by `DerReader`.
+pub const MAX_DER_DEPTH: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.10 & §7.5.7 — Application Tags & Message Types
+// ---------------------------------------------------------------------------
+
+pub const APP_TICKET: u8 = 1u8
+pub const APP_AUTHENTICATOR: u8 = 2u8
+pub const APP_ENC_TICKET_PART: u8 = 3u8
+pub const APP_AS_REQ: u8 = 10u8
+pub const APP_AS_REP: u8 = 11u8
+pub const APP_TGS_REQ: u8 = 12u8
+pub const APP_TGS_REP: u8 = 13u8
+pub const APP_AP_REQ: u8 = 14u8
+pub const APP_AP_REP: u8 = 15u8
+pub const APP_KRB_SAFE: u8 = 20u8
+pub const APP_KRB_PRIV: u8 = 21u8
+pub const APP_KRB_CRED: u8 = 22u8
+pub const APP_ENC_AS_REP_PART: u8 = 25u8
+pub const APP_ENC_TGS_REP_PART: u8 = 26u8
+pub const APP_ENC_AP_REP_PART: u8 = 27u8
+pub const APP_ENC_KRB_PRIV_PART: u8 = 28u8
+pub const APP_ENC_KRB_CRED_PART: u8 = 29u8
+pub const APP_KRB_ERROR: u8 = 30u8
+
+pub const MSG_TYPE_AS_REQ: i32 = 10i32
+pub const MSG_TYPE_AS_REP: i32 = 11i32
+pub const MSG_TYPE_TGS_REQ: i32 = 12i32
+pub const MSG_TYPE_TGS_REP: i32 = 13i32
+pub const MSG_TYPE_AP_REQ: i32 = 14i32
+pub const MSG_TYPE_AP_REP: i32 = 15i32
+pub const MSG_TYPE_KRB_SAFE: i32 = 20i32
+pub const MSG_TYPE_KRB_PRIV: i32 = 21i32
+pub const MSG_TYPE_KRB_CRED: i32 = 22i32
+pub const MSG_TYPE_KRB_ERROR: i32 = 30i32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §6.2 & §7.5.8 — Principal Name Types
+// ---------------------------------------------------------------------------
+
+pub const NT_UNKNOWN: i32 = 0i32
+pub const NT_PRINCIPAL: i32 = 1i32
+pub const NT_SRV_INST: i32 = 2i32
+pub const NT_SRV_HST: i32 = 3i32
+pub const NT_SRV_XHST: i32 = 4i32
+pub const NT_UID: i32 = 5i32
+pub const NT_X500_PRINCIPAL: i32 = 6i32
+pub const NT_SMTP_NAME: i32 = 7i32
+pub const NT_ENTERPRISE: i32 = 10i32
+
+// ---------------------------------------------------------------------------
+// RFC 3961 / RFC 3962 / RFC 4757 / RFC 8009 — Encryption Types (etypes)
+// ---------------------------------------------------------------------------
+
+pub const ETYPE_NULL: i32 = 0i32
+pub const ETYPE_DES_CBC_CRC: i32 = 1i32
+pub const ETYPE_DES_CBC_MD4: i32 = 2i32
+pub const ETYPE_DES_CBC_MD5: i32 = 3i32
+pub const ETYPE_DES3_CBC_MD5: i32 = 5i32
+pub const ETYPE_DES3_CBC_SHA1: i32 = 7i32
+pub const ETYPE_DES3_CBC_SHA1_KD: i32 = 16i32
+pub const ETYPE_AES128_CTS_HMAC_SHA1_96: i32 = 17i32
+pub const ETYPE_AES256_CTS_HMAC_SHA1_96: i32 = 18i32
+pub const ETYPE_AES128_CTS_HMAC_SHA256_128: i32 = 19i32
+pub const ETYPE_AES256_CTS_HMAC_SHA384_192: i32 = 20i32
+pub const ETYPE_RC4_HMAC: i32 = 23i32
+pub const ETYPE_RC4_HMAC_EXP: i32 = 24i32
+pub const ETYPE_CAMELLIA128_CTS_CMAC: i32 = 25i32
+pub const ETYPE_CAMELLIA256_CTS_CMAC: i32 = 26i32
+
+// ---------------------------------------------------------------------------
+// RFC 3961 / RFC 4121 / RFC 8009 — Checksum Types
+// ---------------------------------------------------------------------------
+
+pub const CKSUM_CRC32: i32 = 1i32
+pub const CKSUM_RSA_MD4: i32 = 2i32
+pub const CKSUM_RSA_MD4_DES: i32 = 3i32
+pub const CKSUM_DES_MAC: i32 = 4i32
+pub const CKSUM_DES_MAC_K: i32 = 5i32
+pub const CKSUM_RSA_MD4_DES_K: i32 = 6i32
+pub const CKSUM_RSA_MD5: i32 = 7i32
+pub const CKSUM_RSA_MD5_DES: i32 = 8i32
+pub const CKSUM_RSA_MD5_DES3: i32 = 9i32
+pub const CKSUM_HMAC_SHA1_DES3_KD: i32 = 12i32
+pub const CKSUM_HMAC_SHA1_DES3: i32 = 13i32
+pub const CKSUM_HMAC_SHA1_96_AES128: i32 = 15i32
+pub const CKSUM_HMAC_SHA1_96_AES256: i32 = 16i32
+pub const CKSUM_HMAC_SHA256_128_AES128: i32 = 19i32
+pub const CKSUM_HMAC_SHA384_192_AES256: i32 = 20i32
+pub const CKSUM_GSSAPI: i32 = 0x8003i32
+pub const CKSUM_HMAC_MD5: i32 = -138i32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §7.5.2 / RFC 4556 / RFC 6113 / MS-KILE — Pre-Authentication Data Types
+// ---------------------------------------------------------------------------
+
+pub const PA_TGS_REQ: i32 = 1i32
+pub const PA_ENC_TIMESTAMP: i32 = 2i32
+pub const PA_PW_SALT: i32 = 3i32
+pub const PA_ENC_UNIX_TIME: i32 = 5i32
+pub const PA_SANDIA_SECUREID: i32 = 6i32
+pub const PA_SESAME: i32 = 7i32
+pub const PA_OSF_DCE: i32 = 8i32
+pub const PA_CYBERSAFE_SECUREID: i32 = 9i32
+pub const PA_AFS3_SALT: i32 = 10i32
+pub const PA_ETYPE_INFO: i32 = 11i32
+pub const PA_SAM_CHALLENGE: i32 = 12i32
+pub const PA_SAM_RESPONSE: i32 = 13i32
+pub const PA_PK_AS_REQ_OLD: i32 = 14i32
+pub const PA_PK_AS_REP_OLD: i32 = 15i32
+pub const PA_PK_AS_REQ: i32 = 16i32
+pub const PA_PK_AS_REP: i32 = 17i32
+pub const PA_ETYPE_INFO2: i32 = 19i32
+pub const PA_SVR_REFERRAL_INFO: i32 = 20i32
+pub const PA_PAC_REQUEST: i32 = 128i32
+pub const PA_FOR_USER: i32 = 129i32
+pub const PA_S4U_X509_USER: i32 = 130i32
+pub const PA_FX_COOKIE: i32 = 133i32
+pub const PA_AUTHENTICATION_SET: i32 = 134i32
+pub const PA_AUTH_SET_SELECTED: i32 = 135i32
+pub const PA_FX_FAST: i32 = 136i32
+pub const PA_FX_ERROR: i32 = 137i32
+pub const PA_ENCRYPTED_CHALLENGE: i32 = 138i32
+pub const PA_REQ_ENC_PA_REP: i32 = 149i32
+pub const PA_PAC_OPTIONS: i32 = 167i32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §7.5.3 — Host Address Types
+// ---------------------------------------------------------------------------
+
+pub const ADDR_IPV4: i32 = 2i32
+pub const ADDR_DIRECTIONAL: i32 = 3i32
+pub const ADDR_CHAOSNET: i32 = 5i32
+pub const ADDR_XNS: i32 = 6i32
+pub const ADDR_ISO: i32 = 7i32
+pub const ADDR_DECNET_PHASE_IV: i32 = 12i32
+pub const ADDR_APPLETALK_DDP: i32 = 16i32
+pub const ADDR_NETBIOS: i32 = 20i32
+pub const ADDR_IPV6: i32 = 24i32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §7.5.4 / MS-KILE — Authorization Data Types
+// ---------------------------------------------------------------------------
+
+pub const AD_IF_RELEVANT: i32 = 1i32
+pub const AD_INTENDED_FOR_SERVER: i32 = 2i32
+pub const AD_INTENDED_FOR_APPLICATION_CLASS: i32 = 3i32
+pub const AD_KDC_ISSUED: i32 = 4i32
+pub const AD_AND_OR: i32 = 5i32
+pub const AD_MANDATORY_TICKET_EXTENSIONS: i32 = 6i32
+pub const AD_IN_TICKET_EXTENSIONS: i32 = 7i32
+pub const AD_MANDATORY_FOR_KDC: i32 = 8i32
+pub const AD_OSF_DCE: i32 = 64i32
+pub const AD_SESAME: i32 = 65i32
+pub const AD_WIN2K_PAC: i32 = 128i32
+pub const AD_ETYPE_NEGOTIATION: i32 = 129i32
+pub const AD_AUTH_DATA_AP_OPTIONS: i32 = 143i32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.2.8 / §5.4.1 / §5.5.1 / §5.3 — KerberosFlags Masks (MSB-first)
+// ---------------------------------------------------------------------------
+
+// KDCOptions (RFC 4120 §5.4.1, RFC 6806): bit N maps to (1u32 << (31 - N)).
+pub const KDC_OPT_FORWARDABLE: u32 = 0x4000_0000u32
+pub const KDC_OPT_FORWARDED: u32 = 0x2000_0000u32
+pub const KDC_OPT_PROXIABLE: u32 = 0x1000_0000u32
+pub const KDC_OPT_PROXY: u32 = 0x0800_0000u32
+pub const KDC_OPT_ALLOW_POSTDATE: u32 = 0x0400_0000u32
+pub const KDC_OPT_POSTDATED: u32 = 0x0200_0000u32
+pub const KDC_OPT_RENEWABLE: u32 = 0x0080_0000u32
+pub const KDC_OPT_OPT_HARDWARE_AUTH: u32 = 0x0010_0000u32
+pub const KDC_OPT_CANONICALIZE: u32 = 0x0001_0000u32
+pub const KDC_OPT_DISABLE_TRANSITED_CHECK: u32 = 0x0000_0020u32
+pub const KDC_OPT_RENEWABLE_OK: u32 = 0x0000_0010u32
+pub const KDC_OPT_ENC_TKT_IN_SKEY: u32 = 0x0000_0008u32
+pub const KDC_OPT_RENEW: u32 = 0x0000_0002u32
+pub const KDC_OPT_VALIDATE: u32 = 0x0000_0001u32
+
+// APOptions (RFC 4120 §5.5.1).
+pub const AP_OPT_USE_SESSION_KEY: u32 = 0x4000_0000u32
+pub const AP_OPT_MUTUAL_REQUIRED: u32 = 0x2000_0000u32
+
+// TicketFlags (RFC 4120 §5.3).
+pub const TKT_FLAG_FORWARDABLE: u32 = 0x4000_0000u32
+pub const TKT_FLAG_FORWARDED: u32 = 0x2000_0000u32
+pub const TKT_FLAG_PROXIABLE: u32 = 0x1000_0000u32
+pub const TKT_FLAG_PROXY: u32 = 0x0800_0000u32
+pub const TKT_FLAG_MAY_POSTDATE: u32 = 0x0400_0000u32
+pub const TKT_FLAG_POSTDATED: u32 = 0x0200_0000u32
+pub const TKT_FLAG_INVALID: u32 = 0x0100_0000u32
+pub const TKT_FLAG_RENEWABLE: u32 = 0x0080_0000u32
+pub const TKT_FLAG_INITIAL: u32 = 0x0040_0000u32
+pub const TKT_FLAG_PRE_AUTHENT: u32 = 0x0020_0000u32
+pub const TKT_FLAG_HW_AUTHENT: u32 = 0x0010_0000u32
+pub const TKT_FLAG_TRANSITED_POLICY_CHECKED: u32 = 0x0008_0000u32
+pub const TKT_FLAG_OK_AS_DELEGATE: u32 = 0x0004_0000u32
+pub const TKT_FLAG_ENC_PA_REP: u32 = 0x0001_0000u32
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §7.5.9 / RFC 4556 / IAKERB — Complete Kerberos Error Codes
+// ---------------------------------------------------------------------------
+
+pub const KDC_ERR_NONE: i32 = 0i32
+pub const KDC_ERR_NAME_EXP: i32 = 1i32
+pub const KDC_ERR_SERVICE_EXP: i32 = 2i32
+pub const KDC_ERR_BAD_PVNO: i32 = 3i32
+pub const KDC_ERR_C_OLD_MAST_KVNO: i32 = 4i32
+pub const KDC_ERR_S_OLD_MAST_KVNO: i32 = 5i32
+pub const KDC_ERR_C_PRINCIPAL_UNKNOWN: i32 = 6i32
+pub const KDC_ERR_S_PRINCIPAL_UNKNOWN: i32 = 7i32
+pub const KDC_ERR_PRINCIPAL_NOT_UNIQUE: i32 = 8i32
+pub const KDC_ERR_NULL_KEY: i32 = 9i32
+pub const KDC_ERR_CANNOT_POSTDATE: i32 = 10i32
+pub const KDC_ERR_NEVER_VALID: i32 = 11i32
+pub const KDC_ERR_POLICY: i32 = 12i32
+pub const KDC_ERR_BADOPTION: i32 = 13i32
+pub const KDC_ERR_ETYPE_NOSUPP: i32 = 14i32
+pub const KDC_ERR_SUMTYPE_NOSUPP: i32 = 15i32
+pub const KDC_ERR_PADATA_TYPE_NOSUPP: i32 = 16i32
+pub const KDC_ERR_TRTYPE_NOSUPP: i32 = 17i32
+pub const KDC_ERR_CLIENT_REVOKED: i32 = 18i32
+pub const KDC_ERR_SERVICE_REVOKED: i32 = 19i32
+pub const KDC_ERR_TGT_REVOKED: i32 = 20i32
+pub const KDC_ERR_CLIENT_NOTYET: i32 = 21i32
+pub const KDC_ERR_SERVICE_NOTYET: i32 = 22i32
+pub const KDC_ERR_KEY_EXPIRED: i32 = 23i32
+pub const KDC_ERR_PREAUTH_FAILED: i32 = 24i32
+pub const KDC_ERR_PREAUTH_REQUIRED: i32 = 25i32
+pub const KDC_ERR_SERVER_NOMATCH: i32 = 26i32
+pub const KDC_ERR_MUST_USE_USER2USER: i32 = 27i32
+pub const KDC_ERR_PATH_NOT_ACCEPTED: i32 = 28i32
+pub const KDC_ERR_SVC_UNAVAILABLE: i32 = 29i32
+pub const KRB_AP_ERR_BAD_INTEGRITY: i32 = 31i32
+pub const KRB_AP_ERR_TKT_EXPIRED: i32 = 32i32
+pub const KRB_AP_ERR_TKT_NYV: i32 = 33i32
+pub const KRB_AP_ERR_REPEAT: i32 = 34i32
+pub const KRB_AP_ERR_NOT_US: i32 = 35i32
+pub const KRB_AP_ERR_BADMATCH: i32 = 36i32
+pub const KRB_AP_ERR_SKEW: i32 = 37i32
+pub const KRB_AP_ERR_BADADDR: i32 = 38i32
+pub const KRB_AP_ERR_BADVERSION: i32 = 39i32
+pub const KRB_AP_ERR_MSG_TYPE: i32 = 40i32
+pub const KRB_AP_ERR_MODIFIED: i32 = 41i32
+pub const KRB_AP_ERR_BADORDER: i32 = 42i32
+pub const KRB_AP_ERR_BADKEYVER: i32 = 44i32
+pub const KRB_AP_ERR_NOKEY: i32 = 45i32
+pub const KRB_AP_ERR_MUT_FAIL: i32 = 46i32
+pub const KRB_AP_ERR_BADDIRECTION: i32 = 47i32
+pub const KRB_AP_ERR_METHOD: i32 = 48i32
+pub const KRB_AP_ERR_BADSEQ: i32 = 49i32
+pub const KRB_AP_ERR_INAPP_CKSUM: i32 = 50i32
+pub const KRB_AP_PATH_NOT_ACCEPTED: i32 = 51i32
+pub const KRB_ERR_RESPONSE_TOO_BIG: i32 = 52i32
+pub const KRB_ERR_GENERIC: i32 = 60i32
+pub const KRB_ERR_FIELD_TOOLONG: i32 = 61i32
+pub const KDC_ERROR_CLIENT_NOT_TRUSTED: i32 = 62i32
+pub const KDC_ERROR_KDC_NOT_TRUSTED: i32 = 63i32
+pub const KDC_ERROR_INVALID_SIG: i32 = 64i32
+pub const KDC_ERR_KEY_TOO_WEAK: i32 = 65i32
+pub const KDC_ERR_CERTIFICATE_MISMATCH: i32 = 66i32
+pub const KRB_AP_ERR_NO_TGT: i32 = 67i32
+pub const KDC_ERR_WRONG_REALM: i32 = 68i32
+pub const KRB_AP_ERR_USER_TO_USER_REQUIRED: i32 = 69i32
+pub const KDC_ERR_CANT_VERIFY_CERTIFICATE: i32 = 70i32
+pub const KDC_ERR_INVALID_CERTIFICATE: i32 = 71i32
+pub const KDC_ERR_REVOKED_CERTIFICATE: i32 = 72i32
+pub const KDC_ERR_REVOCATION_STATUS_UNKNOWN: i32 = 73i32
+pub const KDC_ERR_REVOCATION_STATUS_UNAVAILABLE: i32 = 74i32
+pub const KDC_ERR_CLIENT_NAME_MISMATCH: i32 = 75i32
+pub const KDC_ERR_KDC_NAME_MISMATCH: i32 = 76i32
+// RFC 4556 (PKINIT) error codes
+pub const KDC_ERR_INCONSISTENT_KEY_PURPOSE: i32 = 77i32
+pub const KDC_ERR_DIGEST_IN_CERT_NOT_ACCEPTED: i32 = 78i32
+pub const KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED: i32 = 79i32
+pub const KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED: i32 = 80i32
+pub const KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED: i32 = 81i32
+// IAKERB error codes (draft-ietf-kitten-iakerb)
+pub const KRB_AP_ERR_IAKERB_KDC_NOT_FOUND: i32 = 85i32
+pub const KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE: i32 = 86i32
+
+/// Return the canonical RFC 4120 / RFC 4556 / IAKERB mnemonic name for a `KRB-ERROR` `error-code`.
+pub fn krb_error_code_name(code: i32) -> view str {
+    match code {
+        0i32 => "KDC_ERR_NONE",
+        1i32 => "KDC_ERR_NAME_EXP",
+        2i32 => "KDC_ERR_SERVICE_EXP",
+        3i32 => "KDC_ERR_BAD_PVNO",
+        4i32 => "KDC_ERR_C_OLD_MAST_KVNO",
+        5i32 => "KDC_ERR_S_OLD_MAST_KVNO",
+        6i32 => "KDC_ERR_C_PRINCIPAL_UNKNOWN",
+        7i32 => "KDC_ERR_S_PRINCIPAL_UNKNOWN",
+        8i32 => "KDC_ERR_PRINCIPAL_NOT_UNIQUE",
+        9i32 => "KDC_ERR_NULL_KEY",
+        10i32 => "KDC_ERR_CANNOT_POSTDATE",
+        11i32 => "KDC_ERR_NEVER_VALID",
+        12i32 => "KDC_ERR_POLICY",
+        13i32 => "KDC_ERR_BADOPTION",
+        14i32 => "KDC_ERR_ETYPE_NOSUPP",
+        15i32 => "KDC_ERR_SUMTYPE_NOSUPP",
+        16i32 => "KDC_ERR_PADATA_TYPE_NOSUPP",
+        17i32 => "KDC_ERR_TRTYPE_NOSUPP",
+        18i32 => "KDC_ERR_CLIENT_REVOKED",
+        19i32 => "KDC_ERR_SERVICE_REVOKED",
+        20i32 => "KDC_ERR_TGT_REVOKED",
+        21i32 => "KDC_ERR_CLIENT_NOTYET",
+        22i32 => "KDC_ERR_SERVICE_NOTYET",
+        23i32 => "KDC_ERR_KEY_EXPIRED",
+        24i32 => "KDC_ERR_PREAUTH_FAILED",
+        25i32 => "KDC_ERR_PREAUTH_REQUIRED",
+        26i32 => "KDC_ERR_SERVER_NOMATCH",
+        27i32 => "KDC_ERR_MUST_USE_USER2USER",
+        28i32 => "KDC_ERR_PATH_NOT_ACCEPTED",
+        29i32 => "KDC_ERR_SVC_UNAVAILABLE",
+        31i32 => "KRB_AP_ERR_BAD_INTEGRITY",
+        32i32 => "KRB_AP_ERR_TKT_EXPIRED",
+        33i32 => "KRB_AP_ERR_TKT_NYV",
+        34i32 => "KRB_AP_ERR_REPEAT",
+        35i32 => "KRB_AP_ERR_NOT_US",
+        36i32 => "KRB_AP_ERR_BADMATCH",
+        37i32 => "KRB_AP_ERR_SKEW",
+        38i32 => "KRB_AP_ERR_BADADDR",
+        39i32 => "KRB_AP_ERR_BADVERSION",
+        40i32 => "KRB_AP_ERR_MSG_TYPE",
+        41i32 => "KRB_AP_ERR_MODIFIED",
+        42i32 => "KRB_AP_ERR_BADORDER",
+        44i32 => "KRB_AP_ERR_BADKEYVER",
+        45i32 => "KRB_AP_ERR_NOKEY",
+        46i32 => "KRB_AP_ERR_MUT_FAIL",
+        47i32 => "KRB_AP_ERR_BADDIRECTION",
+        48i32 => "KRB_AP_ERR_METHOD",
+        49i32 => "KRB_AP_ERR_BADSEQ",
+        50i32 => "KRB_AP_ERR_INAPP_CKSUM",
+        51i32 => "KRB_AP_PATH_NOT_ACCEPTED",
+        52i32 => "KRB_ERR_RESPONSE_TOO_BIG",
+        60i32 => "KRB_ERR_GENERIC",
+        61i32 => "KRB_ERR_FIELD_TOOLONG",
+        62i32 => "KDC_ERROR_CLIENT_NOT_TRUSTED",
+        63i32 => "KDC_ERROR_KDC_NOT_TRUSTED",
+        64i32 => "KDC_ERROR_INVALID_SIG",
+        65i32 => "KDC_ERR_KEY_TOO_WEAK",
+        66i32 => "KDC_ERR_CERTIFICATE_MISMATCH",
+        67i32 => "KRB_AP_ERR_NO_TGT",
+        68i32 => "KDC_ERR_WRONG_REALM",
+        69i32 => "KRB_AP_ERR_USER_TO_USER_REQUIRED",
+        70i32 => "KDC_ERR_CANT_VERIFY_CERTIFICATE",
+        71i32 => "KDC_ERR_INVALID_CERTIFICATE",
+        72i32 => "KDC_ERR_REVOKED_CERTIFICATE",
+        73i32 => "KDC_ERR_REVOCATION_STATUS_UNKNOWN",
+        74i32 => "KDC_ERR_REVOCATION_STATUS_UNAVAILABLE",
+        75i32 => "KDC_ERR_CLIENT_NAME_MISMATCH",
+        76i32 => "KDC_ERR_KDC_NAME_MISMATCH",
+        77i32 => "KDC_ERR_INCONSISTENT_KEY_PURPOSE",
+        78i32 => "KDC_ERR_DIGEST_IN_CERT_NOT_ACCEPTED",
+        79i32 => "KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED",
+        80i32 => "KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED",
+        81i32 => "KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED",
+        85i32 => "KRB_AP_ERR_IAKERB_KDC_NOT_FOUND",
+        86i32 => "KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE",
+        _ => "KRB_ERR_UNKNOWN",
+    }
+}

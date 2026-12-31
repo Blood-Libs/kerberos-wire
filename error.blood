@@ -1,0 +1,51 @@
+/// Typed wire errors for strict RFC 4120 Kerberos v5 ASN.1/DER decoding and encoding.
+namespace kerberos_wire
+
+/// Errors raised when decoding or encoding Kerberos v5 ASN.1/DER wire messages.
+@derive(Copy, Eq, Show)
+pub enum KrbWireError {
+    /// Input ended before the required number of bytes were available.
+    Truncated { needed: u64, available: u64 }
+    /// Encountered an ASN.1 tag byte other than the expected one.
+    UnexpectedTag { expected: u8, actual: u8, offset: u64 }
+    /// Encountered an ASN.1 tag class other than the expected one.
+    UnexpectedClass { expected: u8, actual: u8, offset: u64 }
+    /// Primitive/constructed bit did not match the ASN.1 type requirement.
+    UnexpectedConstructed { expected: bool, offset: u64 }
+    /// Indefinite length (`0x80`) is forbidden in ASN.1 DER (ITU-T X.690 §10.1).
+    IndefiniteLength { offset: u64 }
+    /// Non-minimal or reserved DER length encoding (ITU-T X.690 §10.1).
+    NonCanonicalLength { offset: u64 }
+    /// Encoded DER length exceeds 64-bit bounds.
+    LengthOverflow { offset: u64 }
+    /// Non-minimal two's-complement DER INTEGER encoding (ITU-T X.690 §8.3.2).
+    NonCanonicalInteger { offset: u64 }
+    /// Decoded ASN.1 INTEGER does not fit into the target signed/unsigned range.
+    IntegerOverflow { offset: u64 }
+    /// Invalid DER BIT STRING encoding (empty, unused bits > 7, non-zero pad bits, or < 32 bits for flags).
+    InvalidBitString { offset: u64 }
+    /// Invalid KerberosString / GeneralString (non-IA5 byte `>= 0x80` per RFC 4120 §5.2.1).
+    InvalidGeneralString { offset: u64 }
+    /// Invalid KerberosTime / GeneralizedTime (not `YYYYMMDDHHMMSSZ` or invalid calendar date/time).
+    InvalidKerberosTime { offset: u64 }
+    /// Invalid DER BOOLEAN value (must be `0x00` or `0xFF` per ITU-T X.690 §11.1).
+    InvalidBoolean { offset: u64 }
+    /// Protocol or ticket version number (`pvno` / `tkt-vno`) is not `5`.
+    InvalidProtocolVersion { actual: i32 }
+    /// Inner `msg-type` integer does not match the enclosing `[APPLICATION N]` tag.
+    MessageTypeMismatch { app_tag: u8, msg_type: i32 }
+    /// Top-level `[APPLICATION N]` tag is not a recognized RFC 4120 Kerberos wire message.
+    UnsupportedApplicationTag { tag: u8 }
+    /// Required context-tagged field `[tag]` is missing from a SEQUENCE.
+    MissingRequiredField { tag: u8, offset: u64 }
+    /// Unexpected, duplicate, or out-of-order context tag inside a SEQUENCE.
+    UnexpectedContextTag { tag: u8, offset: u64 }
+    /// Unconsumed trailing bytes remain after the end of a DER structure.
+    TrailingBytes { remaining: u64, offset: u64 }
+    /// ASN.1 constructed nesting depth exceeded `MAX_DER_DEPTH`.
+    MaxDepthExceeded { depth: u32 }
+    /// Microseconds value outside RFC 4120 §5.2.4 range `0..=999999`.
+    InvalidMicroseconds { value: i32 }
+    /// Caller-provided fixed output buffer was too small for the encoded data.
+    BufferTooSmall { needed: u64, available: u64 }
+}

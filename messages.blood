@@ -1,0 +1,593 @@
+/// Owned RFC 4120 Kerberos v5 wire messages (`AsReq`, `AsRep`, `TgsReq`, `TgsRep`,
+/// `ApReq`, `ApRep`, `KrbSafe`, `KrbPriv`, `KrbCred`, `KrbError`) and strict DER decoders.
+namespace kerberos_wire
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.4.1 / §5.4.2 — KDC-REQ (AS-REQ / TGS-REQ) & KDC-REP (AS-REP / TGS-REP)
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.4.1 `KDC-REQ` (shared body of `[APPLICATION 10] AS-REQ` and `[APPLICATION 12] TGS-REQ`).
+@derive(Eq, Show)
+pub struct KdcReq {
+    pub pvno: i32
+    pub msg_type: i32
+    pub padata: Vec<PaData>
+    pub req_body: KdcReqBody
+}
+
+/// RFC 4120 §5.4.2 `KDC-REP` (shared body of `[APPLICATION 11] AS-REP` and `[APPLICATION 13] TGS-REP`).
+@derive(Eq, Show)
+pub struct KdcRep {
+    pub pvno: i32
+    pub msg_type: i32
+    pub padata: Vec<PaData>
+    pub crealm: Realm
+    pub cname: PrincipalName
+    pub ticket: Ticket
+    pub enc_part: EncryptedData
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.5.1 / §5.5.2 — AP-REQ & AP-REP
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.5.1 `AP-REQ` (`[APPLICATION 14]`).
+@derive(Eq, Show)
+pub struct ApReq {
+    pub pvno: i32
+    pub msg_type: i32
+    pub ap_options: KerberosFlags
+    pub ticket: Ticket
+    pub authenticator: EncryptedData
+}
+
+/// RFC 4120 §5.5.2 `AP-REP` (`[APPLICATION 15]`).
+@derive(Eq, Show)
+pub struct ApRep {
+    pub pvno: i32
+    pub msg_type: i32
+    pub enc_part: EncryptedData
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.6.1 / §5.7.1 / §5.8.1 — KRB-SAFE, KRB-PRIV, KRB-CRED
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.6.1 `KRB-SAFE` (`[APPLICATION 20]`).
+@derive(Eq, Show)
+pub struct KrbSafe {
+    pub pvno: i32
+    pub msg_type: i32
+    pub safe_body: KrbSafeBody
+    pub cksum: Checksum
+}
+
+/// RFC 4120 §5.7.1 `KRB-PRIV` (`[APPLICATION 21]`).
+@derive(Eq, Show)
+pub struct KrbPriv {
+    pub pvno: i32
+    pub msg_type: i32
+    pub enc_part: EncryptedData
+}
+
+/// RFC 4120 §5.8.1 `KRB-CRED` (`[APPLICATION 22]`).
+@derive(Eq, Show)
+pub struct KrbCred {
+    pub pvno: i32
+    pub msg_type: i32
+    pub tickets: Vec<Ticket>
+    pub enc_part: EncryptedData
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4120 §5.9.1 — KRB-ERROR (`[APPLICATION 30]`)
+// ---------------------------------------------------------------------------
+
+/// RFC 4120 §5.9.1 `KRB-ERROR` (`[APPLICATION 30]`).
+@derive(Eq, Show)
+pub struct KrbError {
+    pub pvno: i32
+    pub msg_type: i32
+    pub ctime: Option<KerberosTime>
+    pub cusec: Option<u32>
+    pub stime: KerberosTime
+    pub susec: u32
+    pub error_code: i32
+    pub crealm: Option<Realm>
+    pub cname: Option<PrincipalName>
+    pub realm: Realm
+    pub sname: PrincipalName
+    pub e_text: Option<str>
+    pub e_data: Option<Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// Unified RFC 4120 Top-Level Message Enum
+// ---------------------------------------------------------------------------
+
+/// Any top-level RFC 4120 Kerberos v5 `[APPLICATION N]` wire message.
+@derive(Eq, Show)
+pub enum KrbMessage {
+    AsReq { msg: KdcReq }
+    AsRep { msg: KdcRep }
+    TgsReq { msg: KdcReq }
+    TgsRep { msg: KdcRep }
+    ApReq { msg: ApReq }
+    ApRep { msg: ApRep }
+    KrbSafe { msg: KrbSafe }
+    KrbPriv { msg: KrbPriv }
+    KrbCred { msg: KrbCred }
+    KrbError { msg: KrbError }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Message Body Decoders
+// ---------------------------------------------------------------------------
+
+priv fn decode_kdc_req_inner(data: [u8], mut app: DerCursor, app_tag: u8, expected_msg_type: i32) -> KdcReq fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let pvno: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let msg_type: i32 = c2.read_i32(data)?
+    c2.expect_eof()?
+    if msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type }
+    }
+
+    let padata: Vec<PaData> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let list: Vec<PaData> = decode_padata_seq_cur(data, mut c3)?
+            c3.expect_eof()?
+            list
+        },
+        .None => [],
+    }
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let req_body: KdcReqBody = decode_kdc_req_body_cur(data, mut c4)?
+    c4.expect_eof()?
+    seq.expect_eof()?
+
+    KdcReq { pvno, msg_type, padata, req_body }
+}
+
+priv fn decode_kdc_rep_inner(data: [u8], mut app: DerCursor, app_tag: u8, expected_msg_type: i32) -> KdcRep fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != expected_msg_type {
+        fail .MessageTypeMismatch { app_tag, msg_type }
+    }
+
+    let padata: Vec<PaData> = match seq.read_optional_context(data, 2u8)? {
+        .Some(c2_in) => {
+            let c2: DerCursor = c2_in
+            let list: Vec<PaData> = decode_padata_seq_cur(data, mut c2)?
+            c2.expect_eof()?
+            list
+        },
+        .None => [],
+    }
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let crealm_off: u64 = c3.pos
+    let (crs, cre): (u64, u64) = c3.read_general_string_span(data)?
+    c3.expect_eof()?
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let cname: PrincipalName = decode_principal_name_cur(data, mut c4)?
+    c4.expect_eof()?
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let ticket: Ticket = decode_ticket_cur(data, mut c5)?
+    c5.expect_eof()?
+
+    let c6: DerCursor = seq.read_context(data, 6u8)?
+    let enc_part: EncryptedData = decode_encrypted_data_cur(data, mut c6)?
+    c6.expect_eof()?
+    seq.expect_eof()?
+
+    KdcRep {
+        pvno,
+        msg_type,
+        padata,
+        crealm: Realm { value: ia5_bytes_to_str(data[crs..cre], crealm_off)? },
+        cname,
+        ticket,
+        enc_part,
+    }
+}
+
+priv fn decode_ap_req_inner(data: [u8], mut app: DerCursor) -> ApReq fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_AP_REQ {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REQ, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let ap_options: KerberosFlags = c2.read_kerberos_flags(data)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let ticket: Ticket = decode_ticket_cur(data, mut c3)?
+    c3.expect_eof()?
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let authenticator: EncryptedData = decode_encrypted_data_cur(data, mut c4)?
+    c4.expect_eof()?
+    seq.expect_eof()?
+
+    ApReq { pvno, msg_type, ap_options, ticket, authenticator }
+}
+
+priv fn decode_ap_rep_inner(data: [u8], mut app: DerCursor) -> ApRep fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_AP_REP {
+        fail .MessageTypeMismatch { app_tag: APP_AP_REP, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let enc_part: EncryptedData = decode_encrypted_data_cur(data, mut c2)?
+    c2.expect_eof()?
+    seq.expect_eof()?
+
+    ApRep { pvno, msg_type, enc_part }
+}
+
+priv fn decode_krb_safe_inner(data: [u8], mut app: DerCursor) -> KrbSafe fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_SAFE {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_SAFE, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let safe_body: KrbSafeBody = decode_krb_safe_body_cur(data, mut c2)?
+    c2.expect_eof()?
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let cksum: Checksum = decode_checksum_cur(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbSafe { pvno, msg_type, safe_body, cksum }
+}
+
+priv fn decode_krb_priv_inner(data: [u8], mut app: DerCursor) -> KrbPriv fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_PRIV {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_PRIV, msg_type }
+    }
+
+    // RFC 4120 §5.7.1: NOTE there is no [2] tag in KRB-PRIV.
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedData = decode_encrypted_data_cur(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbPriv { pvno, msg_type, enc_part }
+}
+
+priv fn decode_krb_cred_inner(data: [u8], mut app: DerCursor) -> KrbCred fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_CRED {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_CRED, msg_type }
+    }
+
+    let c2: DerCursor = seq.read_context(data, 2u8)?
+    let tkts_seq: DerCursor = c2.read_sequence(data)?
+    c2.expect_eof()?
+    let tickets: Vec<Ticket> = []
+    while !tkts_seq.is_empty() {
+        tickets.push(decode_ticket_cur(data, mut tkts_seq)?)
+    }
+
+    let c3: DerCursor = seq.read_context(data, 3u8)?
+    let enc_part: EncryptedData = decode_encrypted_data_cur(data, mut c3)?
+    c3.expect_eof()?
+    seq.expect_eof()?
+
+    KrbCred { pvno, msg_type, tickets, enc_part }
+}
+
+priv fn decode_krb_error_inner(data: [u8], mut app: DerCursor) -> KrbError fails { KrbWireError } {
+    let seq: DerCursor = app.read_sequence(data)?
+    app.expect_eof()?
+
+    let c0: DerCursor = seq.read_context(data, 0u8)?
+    let pvno: i32 = c0.read_i32(data)?
+    c0.expect_eof()?
+    if pvno != KRB5_PVNO {
+        fail .InvalidProtocolVersion { actual: pvno }
+    }
+
+    let c1: DerCursor = seq.read_context(data, 1u8)?
+    let msg_type: i32 = c1.read_i32(data)?
+    c1.expect_eof()?
+    if msg_type != MSG_TYPE_KRB_ERROR {
+        fail .MessageTypeMismatch { app_tag: APP_KRB_ERROR, msg_type }
+    }
+
+    let ctime: Option<KerberosTime> = match seq.read_optional_context(data, 2u8)? {
+        .Some(c2_in) => {
+            let c2: DerCursor = c2_in
+            let t: KerberosTime = c2.read_kerberos_time(data)?
+            c2.expect_eof()?
+            .Some(t)
+        },
+        .None => .None,
+    }
+
+    let cusec: Option<u32> = match seq.read_optional_context(data, 3u8)? {
+        .Some(c3_in) => {
+            let c3: DerCursor = c3_in
+            let u: u32 = c3.read_microseconds(data)?
+            c3.expect_eof()?
+            .Some(u)
+        },
+        .None => .None,
+    }
+
+    let c4: DerCursor = seq.read_context(data, 4u8)?
+    let stime: KerberosTime = c4.read_kerberos_time(data)?
+    c4.expect_eof()?
+
+    let c5: DerCursor = seq.read_context(data, 5u8)?
+    let susec: u32 = c5.read_microseconds(data)?
+    c5.expect_eof()?
+
+    let c6: DerCursor = seq.read_context(data, 6u8)?
+    let error_code: i32 = c6.read_i32(data)?
+    c6.expect_eof()?
+
+    let crealm: Option<Realm> = match seq.read_optional_context(data, 7u8)? {
+        .Some(c7_in) => {
+            let c7: DerCursor = c7_in
+            let off: u64 = c7.pos
+            let (s, e): (u64, u64) = c7.read_general_string_span(data)?
+            c7.expect_eof()?
+            .Some(Realm { value: ia5_bytes_to_str(data[s..e], off)? })
+        },
+        .None => .None,
+    }
+
+    let cname: Option<PrincipalName> = match seq.read_optional_context(data, 8u8)? {
+        .Some(c8_in) => {
+            let c8: DerCursor = c8_in
+            let p: PrincipalName = decode_principal_name_cur(data, mut c8)?
+            c8.expect_eof()?
+            .Some(p)
+        },
+        .None => .None,
+    }
+
+    let c9: DerCursor = seq.read_context(data, 9u8)?
+    let realm_off: u64 = c9.pos
+    let (rs, re): (u64, u64) = c9.read_general_string_span(data)?
+    c9.expect_eof()?
+
+    let c10: DerCursor = seq.read_context(data, 10u8)?
+    let sname: PrincipalName = decode_principal_name_cur(data, mut c10)?
+    c10.expect_eof()?
+
+    let e_text: Option<str> = match seq.read_optional_context(data, 11u8)? {
+        .Some(c11_in) => {
+            let c11: DerCursor = c11_in
+            let off: u64 = c11.pos
+            let (s, e): (u64, u64) = c11.read_general_string_span(data)?
+            c11.expect_eof()?
+            .Some(ia5_bytes_to_str(data[s..e], off)?)
+        },
+        .None => .None,
+    }
+
+    let e_data: Option<Vec<u8>> = match seq.read_optional_context(data, 12u8)? {
+        .Some(c12_in) => {
+            let c12: DerCursor = c12_in
+            let (s, e): (u64, u64) = c12.read_octet_string_span(data)?
+            c12.expect_eof()?
+            .Some(slice_to_vec(data[s..e]))
+        },
+        .None => .None,
+    }
+
+    seq.expect_eof()?
+
+    KrbError {
+        pvno,
+        msg_type,
+        ctime,
+        cusec,
+        stime,
+        susec,
+        error_code,
+        crealm,
+        cname,
+        realm: Realm { value: ia5_bytes_to_str(data[rs..re], realm_off)? },
+        sname,
+        e_text,
+        e_data,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Owned Message Decoders
+// ---------------------------------------------------------------------------
+
+/// Decode an `[APPLICATION 10] AS-REQ` message from strict DER bytes.
+pub fn decode_as_req(data: [u8]) -> KdcReq fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_AS_REQ)?
+    cur.expect_eof()?
+    decode_kdc_req_inner(data, mut app, APP_AS_REQ, MSG_TYPE_AS_REQ)?
+}
+
+/// Decode an `[APPLICATION 11] AS-REP` message from strict DER bytes.
+pub fn decode_as_rep(data: [u8]) -> KdcRep fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_AS_REP)?
+    cur.expect_eof()?
+    decode_kdc_rep_inner(data, mut app, APP_AS_REP, MSG_TYPE_AS_REP)?
+}
+
+/// Decode an `[APPLICATION 12] TGS-REQ` message from strict DER bytes.
+pub fn decode_tgs_req(data: [u8]) -> KdcReq fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_TGS_REQ)?
+    cur.expect_eof()?
+    decode_kdc_req_inner(data, mut app, APP_TGS_REQ, MSG_TYPE_TGS_REQ)?
+}
+
+/// Decode an `[APPLICATION 13] TGS-REP` message from strict DER bytes.
+pub fn decode_tgs_rep(data: [u8]) -> KdcRep fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_TGS_REP)?
+    cur.expect_eof()?
+    decode_kdc_rep_inner(data, mut app, APP_TGS_REP, MSG_TYPE_TGS_REP)?
+}
+
+/// Decode an `[APPLICATION 14] AP-REQ` message from strict DER bytes.
+pub fn decode_ap_req(data: [u8]) -> ApReq fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_AP_REQ)?
+    cur.expect_eof()?
+    decode_ap_req_inner(data, mut app)?
+}
+
+/// Decode an `[APPLICATION 15] AP-REP` message from strict DER bytes.
+pub fn decode_ap_rep(data: [u8]) -> ApRep fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_AP_REP)?
+    cur.expect_eof()?
+    decode_ap_rep_inner(data, mut app)?
+}
+
+/// Decode an `[APPLICATION 20] KRB-SAFE` message from strict DER bytes.
+pub fn decode_krb_safe(data: [u8]) -> KrbSafe fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_KRB_SAFE)?
+    cur.expect_eof()?
+    decode_krb_safe_inner(data, mut app)?
+}
+
+/// Decode an `[APPLICATION 21] KRB-PRIV` message from strict DER bytes.
+pub fn decode_krb_priv(data: [u8]) -> KrbPriv fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_KRB_PRIV)?
+    cur.expect_eof()?
+    decode_krb_priv_inner(data, mut app)?
+}
+
+/// Decode an `[APPLICATION 22] KRB-CRED` message from strict DER bytes.
+pub fn decode_krb_cred(data: [u8]) -> KrbCred fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_KRB_CRED)?
+    cur.expect_eof()?
+    decode_krb_cred_inner(data, mut app)?
+}
+
+/// Decode an `[APPLICATION 30] KRB-ERROR` message from strict DER bytes.
+pub fn decode_krb_error(data: [u8]) -> KrbError fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let app: DerCursor = cur.read_application(data, APP_KRB_ERROR)?
+    cur.expect_eof()?
+    decode_krb_error_inner(data, mut app)?
+}
+
+/// Decode any top-level RFC 4120 `[APPLICATION N]` Kerberos v5 wire message.
+pub fn decode_message(data: [u8]) -> KrbMessage fails { KrbWireError } {
+    let cur: DerCursor = DerCursor.new(data.len())
+    let (tag_num, app): (u8, DerCursor) = cur.read_any_application(data)?
+    cur.expect_eof()?
+    match tag_num {
+        10u8 => .AsReq { msg: decode_kdc_req_inner(data, mut app, APP_AS_REQ, MSG_TYPE_AS_REQ)? },
+        11u8 => .AsRep { msg: decode_kdc_rep_inner(data, mut app, APP_AS_REP, MSG_TYPE_AS_REP)? },
+        12u8 => .TgsReq { msg: decode_kdc_req_inner(data, mut app, APP_TGS_REQ, MSG_TYPE_TGS_REQ)? },
+        13u8 => .TgsRep { msg: decode_kdc_rep_inner(data, mut app, APP_TGS_REP, MSG_TYPE_TGS_REP)? },
+        14u8 => .ApReq { msg: decode_ap_req_inner(data, mut app)? },
+        15u8 => .ApRep { msg: decode_ap_rep_inner(data, mut app)? },
+        20u8 => .KrbSafe { msg: decode_krb_safe_inner(data, mut app)? },
+        21u8 => .KrbPriv { msg: decode_krb_priv_inner(data, mut app)? },
+        22u8 => .KrbCred { msg: decode_krb_cred_inner(data, mut app)? },
+        30u8 => .KrbError { msg: decode_krb_error_inner(data, mut app)? },
+        _ => fail .UnsupportedApplicationTag { tag: tag_num },
+    }
+}

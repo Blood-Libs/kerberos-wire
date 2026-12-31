@@ -1,0 +1,20 @@
+/// Pure Blood RFC 4120 Kerberos v5 ASN.1/DER binary wire codec:
+/// - Strict canonical ASN.1 DER primitive reader (`DerReader`, `@derive(Copy)`, zero-alloc)
+///   and canonical DER writer (`DerWriter` over `std.bytes.Bytes`)
+/// - Complete RFC 4120 / RFC 4121 / RFC 3961 / RFC 4556 / MS-KILE constants (all 68+ error codes,
+///   encryption types, checksum types, pre-auth types, address types, KDC/AP/Ticket flags)
+/// - Core data structures (`PrincipalName`, `Realm`, `EncryptedData`, `EncryptionKey`, `Checksum`,
+///   `HostAddress`, `PaData`, `AuthorizationDataElement`, `Ticket`, `KdcReqBody`, `KrbSafeBody`)
+/// - All core RFC 4120 APPLICATION messages (`AsReq`, `AsRep`, `TgsReq`, `TgsRep`, `ApReq`,
+///   `ApRep`, `KrbSafe`, `KrbPriv`, `KrbCred`, `KrbError`)
+/// - Zero-allocation `KrbMessageView` + `TicketView` + `PrincipalNameIter` + `PaDataIter` +
+///   `EtypeIter` + `HostAddressIter` + `TicketIter` proven under `@budget(max_heap_allocs: 0)`
+/// - Canonical DER wire encoders 100% interoperable with `Devolutions/picky-rs` (`picky-krb 0.14.0`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "kerberos_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
