@@ -1,0 +1,28 @@
+# kerberos-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 4120 Kerberos v5 ASN.1/DER binary wire codec: AS/TGS/AP Req/Rep, KRB-SAFE/PRIV/CRED/ERROR, Ticket, PA-DATA, 75 error codes & canonical DER writer
+
+- Version: v0.1.0
+- Package name: kerberos_wire
+- Install: `blood pkg add github:Blood-Libs/kerberos-wire@v0.1.0 --name kerberos_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/kerberos-wire
+- Docs: https://blood-libs.github.io/kerberos-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.232 ms vs Rust 0.962 ms (4.14x Rust/Blood)
+- WASM32: Blood 0.286 ms vs Rust 1.384 ms
+- Native ELF: Blood 189.7 KiB vs Rust 433.7 KiB (-56%)
+- Peak RSS: Blood 1916 KiB vs Rust 2372 KiB (-19%)
+
+## Modules (7 source files, 6381 LOC, 80 pub fn)
+- `constants.blood` (372 LOC, 1 pub fn, 227 pub types)
+- `der.blood` (1146 LOC, 12 pub fn, 21 pub types)
+- `error.blood` (51 LOC, 0 pub fn, 1 pub types)
+- `messages.blood` (593 LOC, 11 pub fn, 9 pub types)
+- `types.blood` (711 LOC, 16 pub fn, 12 pub types)
+- `view.blood` (1164 LOC, 6 pub fn, 24 pub types)
+- `writer.blood` (593 LOC, 34 pub fn, 0 pub types)
