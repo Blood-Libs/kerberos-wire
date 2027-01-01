@@ -1,8 +1,18 @@
 # `kerberos_wire` — Pure Blood Zero-Alloc RFC 4120 Kerberos v5 ASN.1/DER Wire Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/kerberos-wire@v0.1.0 --name kerberos_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/kerberos-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/kerberos-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/kerberos-wire@v0.1.0 --name kerberos_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/kerberos-wire/](https://blood-libs.github.io/kerberos-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.232 ms | 0.962 ms | **Blood 4.14× faster** |
+| WASM32 `Oz` gz | 12.6 KiB | 53.8 KiB | -77% |
+| Native ELF / RSS | 189.7 KiB / 1916 KiB | 433.7 KiB / 2372 KiB | -56% ELF |
+| LLVM Tests | 32/32 passed (0.94s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, strict canonical **ASN.1/DER binary wire codec** for **RFC 4120 (The Kerberos Network
 Authentication Service V5)** and **RFC 4121 / MS-KILE** extensions in pure **Blood `v0.0.26`**,
